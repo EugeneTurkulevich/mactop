@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 
 
 // Metrics structure passed from Go
@@ -143,6 +145,7 @@ typedef enum {
   SeriesGPUFreq,
   SeriesANE,
   SeriesMem,
+  SeriesMemBW,
   SeriesNetIn,
   SeriesNetOut,
   SeriesDiskRead,
@@ -532,6 +535,8 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 // Top of an auto-scaled graph as currently shown; eased towards the real
 // maximum so the scale glides instead of snapping.
 @property(assign, nonatomic) double shownMax;
+// The same for the second scale, when that one is automatic.
+@property(assign, nonatomic) double shownAltMax;
 - (void)setCellWidth:(CGFloat)width;
 @end
 @implementation MactopChartView
@@ -1555,7 +1560,9 @@ static CGFloat chartFraction(double value, double min, double max) {
 // automatic: the largest value in view, never below `floor`. A second
 // scale, altMin..altMax in `altUnit`, is there when altMax > altMin: the
 // secondary series is then plotted against it instead, and it gets its own
-// column of labels on the axis. A `bare` graph is drawn without axis and
+// column of labels on the axis. With altFloor > 0 the second scale is
+// automatic too, from altMin to the largest value of the secondary series in
+// view, never below altFloor. A `bare` graph is drawn without axis and
 // legend: it sits in a row of graphs on one scale, and the last one in the
 // row carries both.
 typedef enum {
@@ -1563,8 +1570,10 @@ typedef enum {
   ChartUnitCelsius,
   ChartUnitThroughput,
   ChartUnitWatts,
-  ChartUnitFrequency
+  ChartUnitFrequency,
+  ChartUnitBandwidth
 } chart_unit_t;
+enum { ChartUnitCount = ChartUnitBandwidth + 1 };
 typedef struct {
   double min;
   double max;
@@ -1572,16 +1581,21 @@ typedef struct {
   chart_unit_t unit;
   double altMin;
   double altMax;
+  double altFloor;
   chart_unit_t altUnit;
   BOOL bare;
 } chart_scale_t;
 static const chart_scale_t kChartPercent = {
-    0, 100, 0, ChartUnitPercent, 0, 0, ChartUnitPercent, NO};
+    0, 100, 0, ChartUnitPercent, 0, 0, 0, ChartUnitPercent, NO};
 static const chart_scale_t kChartThroughput = {
-    0, 0, 1024, ChartUnitThroughput, 0, 0, ChartUnitPercent, NO};
+    0, 0, 1024, ChartUnitThroughput, 0, 0, 0, ChartUnitPercent, NO};
 // Power against its own automatic scale, temperature against a fixed one.
 static const chart_scale_t kChartWattsCelsius = {
-    0, 0, 5, ChartUnitWatts, 20, 110, ChartUnitCelsius, NO};
+    0, 0, 5, ChartUnitWatts, 20, 110, 0, ChartUnitCelsius, NO};
+// Memory in use in percent, memory bandwidth in GB/s against an automatic
+// scale: what it peaks at depends on the chip, from a few GB/s to hundreds.
+static const chart_scale_t kChartPercentBandwidth = {
+    0, 100, 0, ChartUnitPercent, 0, 0, 1, ChartUnitBandwidth, NO};
 
 // Top frequencies of the CPU clusters and of the GPU in MHz, from the
 // latest sample; 0 until known.
@@ -1612,6 +1626,10 @@ static NSString *chartAxisLabel(double value, chart_unit_t unit) {
     if (value >= 1000)
       return [NSString stringWithFormat:@"%.1f GHz", value / 1000.0];
     return [NSString stringWithFormat:@"%.0f MHz", value];
+  case ChartUnitBandwidth:
+    return [NSString
+        stringWithFormat:(value > 0 && value < 10) ? @"%.1f GB/s" : @"%.0f GB/s",
+                         value];
   }
   return @"";
 }
@@ -1629,6 +1647,8 @@ static NSString *chartWidestLabel(chart_unit_t unit) {
     return @"999.9 MB/s";
   case ChartUnitFrequency:
     return @"999 MHz";
+  case ChartUnitBandwidth:
+    return @"999 GB/s";
   }
   return @"";
 }
@@ -1643,13 +1663,14 @@ static CGFloat chartAltColumnX(NSDictionary *attrs, chart_unit_t unit) {
 }
 static CGFloat chartAxisWidth(NSDictionary *attrs) {
   CGFloat width = 0;
-  for (int unit = ChartUnitPercent; unit <= ChartUnitFrequency; unit++)
+  for (int unit = 0; unit < ChartUnitCount; unit++)
     width = MAX(width,
                 [chartWidestLabel(unit) sizeWithAttributes:attrs].width);
-  // The two pairs of scales that share an axis.
-  chart_unit_t pairs[2][2] = {{ChartUnitPercent, ChartUnitFrequency},
+  // The pairs of scales that share an axis.
+  chart_unit_t pairs[3][2] = {{ChartUnitPercent, ChartUnitFrequency},
+                              {ChartUnitPercent, ChartUnitBandwidth},
                               {ChartUnitWatts, ChartUnitCelsius}};
-  for (int i = 0; i < 2; i++)
+  for (int i = 0; i < 3; i++)
     width = MAX(width,
                 chartAltColumnX(attrs, pairs[i][0]) +
                     [chartWidestLabel(pairs[i][1]) sizeWithAttributes:attrs]
@@ -1791,6 +1812,24 @@ static NSBezierPath *historyPath(int series, double end, double window,
   return path;
 }
 
+// Largest value of a series since `from`, never below `floor`.
+static double historyWindowMax(int series, double from, double floor) {
+  double max = floor;
+  for (int i = 0; i < g_historyCount; i++) {
+    int slot = historySlot(i);
+    if (g_historyTime[slot] >= from && g_history[series][slot] > max)
+      max = g_history[series][slot];
+  }
+  return max;
+}
+
+// Top of an automatic scale on its way from `shown` to `target`.
+static double chartEasedMax(double shown, double target) {
+  if (shown <= 0 || fabs(target - shown) < target * 0.005)
+    return target;
+  return shown + (target - shown) * 0.2;
+}
+
 // One history graph. `secondary` is an optional second series drawn as a
 // dashed line with no fill; `legend` and `secondaryLegend` then name the two
 // next to a sample of each line. A dot marks the current value of each series
@@ -1817,26 +1856,24 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
   double end = historyShownTime();
 
   BOOL autoScale = scale.max <= 0;
-  BOOL hasAlt = scale.altMax > scale.altMin;
+  BOOL autoAlt = secondary != kNoSeries && scale.altFloor > 0;
+  BOOL hasAlt = scale.altMax > scale.altMin || autoAlt;
   double minVal = scale.min;
   double maxVal = scale.max;
+  double altMin = scale.altMin;
+  double altMax = scale.altMax;
   if (autoScale) {
-    double target = scale.floor;
-    for (int i = 0; i < g_historyCount; i++) {
-      int slot = historySlot(i);
-      if (g_historyTime[slot] < end - window)
-        continue;
-      if (g_history[primary][slot] > target)
-        target = g_history[primary][slot];
-      if (secondary != kNoSeries && !hasAlt &&
-          g_history[secondary][slot] > target)
-        target = g_history[secondary][slot];
-    }
-    if (view.shownMax <= 0 || fabs(target - view.shownMax) < target * 0.005)
-      view.shownMax = target;
-    else
-      view.shownMax += (target - view.shownMax) * 0.2;
+    double target = historyWindowMax(primary, end - window, scale.floor);
+    if (secondary != kNoSeries && !hasAlt)
+      target = historyWindowMax(secondary, end - window, target);
+    view.shownMax = chartEasedMax(view.shownMax, target);
     maxVal = view.shownMax;
+  }
+  if (autoAlt) {
+    view.shownAltMax = chartEasedMax(
+        view.shownAltMax,
+        historyWindowMax(secondary, end - window, altMin + scale.altFloor));
+    altMax = view.shownAltMax;
   }
 
   if (systemColors)
@@ -1859,8 +1896,8 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
   NSBezierPath *line2 =
       secondary != kNoSeries
           ? historyPath(secondary, end, window, chart,
-                        hasAlt ? scale.altMin : minVal,
-                        hasAlt ? scale.altMax : maxVal, &head2, NULL)
+                        hasAlt ? altMin : minVal, hasAlt ? altMax : maxVal,
+                        &head2, NULL)
           : nil;
 
   [NSGraphicsContext saveGraphicsState];
@@ -1916,8 +1953,7 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
     [tick drawAtPoint:NSMakePoint(NSMaxX(chart) + axisGap, ty)
         withAttributes:axisAttrs];
     if (hasAlt) {
-      double altTicks[3] = {scale.altMax, (scale.altMin + scale.altMax) / 2.0,
-                            scale.altMin};
+      double altTicks[3] = {altMax, (altMin + altMax) / 2.0, altMin};
       [chartAxisLabel(altTicks[i], scale.altUnit)
              drawAtPoint:NSMakePoint(NSMaxX(chart) + axisGap +
                                          chartAltColumnX(axisAttrs, scale.unit),
@@ -1991,7 +2027,8 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
 static NSArray<MactopRow *> *g_panelCpuSparks = nil;
 
 // One CPU cluster: its usage - effective or plain, as the option says - and
-// its clock. The cluster graphs share a scale: every clock is plotted
+// its clock. The title names the CPU: the graphs sit among those of the GPU
+// and the rest, where a bare cluster name does not say whose it is. The cluster graphs share a scale: every clock is plotted
 // against the top frequency of the fastest cluster, so the lines compare
 // across graphs, and only the last graph in the row draws the axis and the
 // legend.
@@ -2013,7 +2050,10 @@ static void drawClusterHistory(MactopChartView *view, NSSize size, int cluster,
               (effective ? SeriesClusterEffective : SeriesClusterPlain) +
                   cluster,
               clock ? SeriesClusterFreq + cluster : kNoSeries, cpuColor(),
-              chartTitle(titleKey).localizedUppercaseString,
+              [NSString
+                  stringWithFormat:@"%@ %@", localize(@"Menu_CPU"),
+                                   chartTitle(titleKey)
+                                       .localizedUppercaseString],
               chartTitle(effective ? @"Menu_Effective" : @"Menu_Usage"),
               chartTitle(@"Menu_Frequency"), scale);
 }
@@ -2059,6 +2099,54 @@ static NSUInteger panelCpuSparkCount(void) {
 }
 static MactopRow *g_panelHistoryHeader = nil;
 static MactopBrandingView *g_panelBrand = nil;
+static NSTextField *g_panelUptime = nil;
+
+// Time since boot in seconds, sleep included, as the TUI reports it; 0 when
+// unknown.
+static long systemUptimeSeconds(void) {
+  struct timeval boot;
+  size_t size = sizeof(boot);
+  if (sysctlbyname("kern.boottime", &boot, &size, NULL, 0) != 0)
+    return 0;
+  struct timeval now;
+  gettimeofday(&now, NULL);
+  return now.tv_sec > boot.tv_sec ? (long)(now.tv_sec - boot.tv_sec) : 0;
+}
+
+// To the minute: the header is redrawn with every sample, and seconds
+// ticking there would only pull the eye.
+static NSString *panelUptimeValue(long seconds) {
+  long days = seconds / 86400;
+  long hours = (seconds / 3600) % 24;
+  long minutes = (seconds / 60) % 60;
+  if (days > 0)
+    return [NSString stringWithFormat:@"%ldd %ldh %ldm", days, hours, minutes];
+  if (hours > 0)
+    return [NSString stringWithFormat:@"%ldh %ldm", hours, minutes];
+  return [NSString stringWithFormat:@"%ldm", minutes];
+}
+
+static NSAttributedString *panelUptimeText(long seconds) {
+  NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+  style.alignment = NSTextAlignmentRight;
+  NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
+      initWithString:[NSString stringWithFormat:@"%@  ",
+                                                chartTitle(@"Info_Uptime")]
+          attributes:@{
+            NSFontAttributeName : headerFont(),
+            NSForegroundColorAttributeName : labelDimColor(),
+            NSParagraphStyleAttributeName : style
+          }];
+  [text appendAttributedString:
+            [[NSAttributedString alloc]
+                initWithString:panelUptimeValue(seconds)
+                    attributes:@{
+                      NSFontAttributeName : headerFont(),
+                      NSForegroundColorAttributeName : headerColor(),
+                      NSParagraphStyleAttributeName : style
+                    }]];
+  return text;
+}
 static NSBox *g_panelSepTop = nil;
 static NSBox *g_panelSepBottom = nil;
 static NSMutableArray<NSView *> *g_panelActions = nil;
@@ -2257,10 +2345,18 @@ static void layoutPanel(void) {
   CGFloat y = totalH - kPanelPad - kPanelHeaderH;
   CGFloat brandW = 84;
   [g_panelBrand setFrameOrigin:NSMakePoint(kPanelPad, y)];
+  // Uptime sits at the right end of the header, in a slot as wide as the
+  // longest value it can show, so the model name beside it never shifts.
+  CGFloat uptimeW =
+      ceil([panelUptimeText(999L * 86400 + 23 * 3600 + 59 * 60) size].width) +
+      4;
+  CGFloat headerY = y + (kPanelHeaderH - kPanelRowH) / 2.0;
+  g_panelUptime.frame =
+      NSMakeRect(kPanelPad + contentW - kPanelRowInset - uptimeW, headerY,
+                 uptimeW, kPanelRowH);
   MactopLabelView *model = (MactopLabelView *)g_delegate.modelItem.view;
-  [model setRowWidth:contentW - brandW];
-  [model setFrameOrigin:NSMakePoint(kPanelPad + brandW,
-                                    y + (kPanelHeaderH - kPanelRowH) / 2.0)];
+  [model setRowWidth:contentW - brandW - uptimeW];
+  [model setFrameOrigin:NSMakePoint(kPanelPad + brandW, headerY)];
   y -= 5;
   g_panelSepTop.frame =
       NSMakeRect(kPanelPad + kPanelRowInset, y, contentW - 2 * kPanelRowInset, 1);
@@ -2555,8 +2651,9 @@ static void buildMenu(void) {
         });
     g_delegate.memSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
-          drawHistory(view, size, SeriesMem, kNoSeries, memColor(),
-                      chartTitle(@"Menu_RAM"), nil, nil, kChartPercent);
+          drawHistory(view, size, SeriesMem, SeriesMemBW, memColor(),
+                      chartTitle(@"Menu_RAM"), chartTitle(@"Menu_Usage"),
+                      chartTitle(@"Menu_DRAMBW"), kChartPercentBandwidth);
         });
     g_delegate.diskSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
@@ -2667,6 +2764,9 @@ static void buildMenu(void) {
         [[MactopBrandingView alloc] initWithFrame:NSMakeRect(0, 0, 84, 24)];
     [background addSubview:g_panelBrand];
     [background addSubview:g_delegate.modelItem.view];
+    g_panelUptime = [NSTextField labelWithString:@""];
+    g_panelUptime.lineBreakMode = NSLineBreakByClipping;
+    [background addSubview:g_panelUptime];
     g_panelSepTop = [[NSBox alloc] initWithFrame:NSZeroRect];
     g_panelSepTop.boxType = NSBoxSeparator;
     [background addSubview:g_panelSepTop];
@@ -2861,6 +2961,7 @@ void cleanupMenuBar(void) {
     g_gpuFreqMaxMHz = metrics.gpu_freq_max_mhz;
     sample[SeriesANE] = metrics.ane_percent;
     sample[SeriesMem] = memPct;
+    sample[SeriesMemBW] = metrics.dram_bw_combined_gbs;
     sample[SeriesNetIn] = metrics.net_in_bytes_per_sec;
     sample[SeriesNetOut] = metrics.net_out_bytes_per_sec;
     sample[SeriesDiskRead] = metrics.disk_read_kb_per_sec * 1024.0;
@@ -2902,6 +3003,8 @@ void cleanupMenuBar(void) {
     [coreStr appendFormat:@" + %dGPU", metrics.gpu_core_count];
     mv.label.stringValue = [NSString
         stringWithFormat:@"%s  (%@)", metrics.model_name, coreStr];
+    g_panelUptime.attributedStringValue =
+        panelUptimeText(systemUptimeSeconds());
 
     MactopMetricView *v = (MactopMetricView *)self.cpuUsageItem.view;
     [v setTwoToneLabel:localize(@"Menu_Usage")
