@@ -71,6 +71,7 @@ typedef struct {
   int show_effective;
   int show_cpu_cores;
   int show_temp_fans;
+  int gpu_area;
   int font_size;
   int power_font_size;
   int item_spacing;
@@ -88,7 +89,7 @@ extern void GoSaveMenuBarConfig(
                                 int showCPU, int showGPU, int showANE,
                                 int showMem, int showPower, int showPercent,
                                 int showEffective, int showCPUCores,
-                                int showTempFans,
+                                int showTempFans, int gpuArea,
                                 int fontSize, int powerFontSize,
                                 int itemSpacing, int systemColors,
                                 const char *cpuHex, const char *gpuHex,
@@ -108,6 +109,7 @@ static menubar_config_t g_config = {
     .show_effective = 0,
     .show_cpu_cores = 0,
     .show_temp_fans = 0,
+    .gpu_area = 0,
     .font_size = 10,
     .power_font_size = 11,
     .item_spacing = 6,
@@ -188,6 +190,13 @@ static CGFloat coreBarWidth(int coreCount) {
     width += coreStartsCluster(i, coreCount) ? kCoreClusterGap : kCoreColumnGap;
   }
   return width;
+}
+
+// A stopped fan reads "0RPM" rather than a lone "0": next to a temperature a
+// bare zero is not obviously a fan speed, and the unit fills about the same
+// width as a four-digit reading.
+static NSString *fanSpeedText(int rpm) {
+  return rpm > 0 ? [NSString stringWithFormat:@"%d", rpm] : @"0RPM";
 }
 
 // ---- Panel geometry ----
@@ -563,6 +572,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong) NSButton *powerCheck;
 @property(strong) NSButton *percentCheck;
 @property(strong) NSButton *effectiveCheck;
+@property(strong) NSButton *gpuAreaCheck;
 @property(strong) NSButton *coresCheck;
 @property(strong) NSButton *tempFansCheck;
 @property(strong) NSButton *systemColorsCheck;
@@ -784,6 +794,13 @@ static NSString *settingsHeaderTitle(NSString *key) {
                                 width:leftW];
   _effectiveCheck.toolTip = localize(@"Menu_EffectiveUsageHint");
   y += rowStep;
+  _gpuAreaCheck = [self addCheckbox:@"Menu_GPUArea"
+                                 to:view
+                                atX:leftX + indent
+                                  y:y
+                              width:leftW - indent];
+  _gpuAreaCheck.toolTip = localize(@"Menu_GPUAreaHint");
+  y += rowStep;
   CGFloat leftBottom = y;
 
   // --- Right column: size and spacing ---
@@ -880,6 +897,9 @@ static NSString *settingsHeaderTitle(NSString *key) {
       g_config.show_cpu_cores ? NSControlStateValueOn : NSControlStateValueOff;
   _tempFansCheck.state =
       g_config.show_temp_fans ? NSControlStateValueOn : NSControlStateValueOff;
+  _gpuAreaCheck.state =
+      g_config.gpu_area ? NSControlStateValueOn : NSControlStateValueOff;
+  _gpuAreaCheck.enabled = g_config.show_effective != 0;
   _systemColorsCheck.state =
       useSystemColors() ? NSControlStateValueOn : NSControlStateValueOff;
   _coresCheck.enabled = g_config.show_cpu != 0;
@@ -933,6 +953,8 @@ static NSString *settingsHeaderTitle(NSString *key) {
   g_config.show_effective = _effectiveCheck.state == NSControlStateValueOn;
   g_config.show_cpu_cores = _coresCheck.state == NSControlStateValueOn;
   g_config.show_temp_fans = _tempFansCheck.state == NSControlStateValueOn;
+  g_config.gpu_area = _gpuAreaCheck.state == NSControlStateValueOn;
+  _gpuAreaCheck.enabled = g_config.show_effective != 0;
   g_config.system_colors = _systemColorsCheck.state == NSControlStateValueOn;
   _coresCheck.enabled = g_config.show_cpu != 0;
   [self syncColorWellsEnabled];
@@ -1328,6 +1350,7 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
                                 withString:@"0"
                            startingAtIndex:0] sizeWithAttributes:fanAttrs]
                  .width;
+      fanW = MAX(fanW, [fanSpeedText(0) sizeWithAttributes:fanAttrs].width);
       tempSectionW += fanGap + fanW;
     }
     tempSectionW += tempPadR;
@@ -1363,7 +1386,7 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
   }
   if (g_config.show_gpu) {
     drawHBar(@"G", gpu, gpuColor(), x, barY, barW, barH, g_config.show_percent,
-             NULL, 0, (bar_base_t){gpuBase, NULL, YES});
+             NULL, 0, (bar_base_t){gpuBase, NULL, g_config.gpu_area != 0});
     x += sectionW + gap;
   }
   if (g_config.show_ane) {
@@ -1385,7 +1408,7 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
           withAttributes:tempAttrs];
     CGFloat fx = x + tempW + fanGap;
     for (int i = 0; i < shownFans; i++) {
-      NSString *fs = [NSString stringWithFormat:@"%d", fanRpm[i]];
+      NSString *fs = fanSpeedText(fanRpm[i]);
       NSSize fsz = [fs sizeWithAttributes:fanAttrs];
       CGFloat fy;
       if (shownFans == 1) {
@@ -1519,7 +1542,7 @@ static void persistConfig(void) {
             g_config.show_cpu, g_config.show_gpu, g_config.show_ane,
             g_config.show_memory, g_config.show_power, g_config.show_percent,
             g_config.show_effective, g_config.show_cpu_cores,
-            g_config.show_temp_fans,
+            g_config.show_temp_fans, g_config.gpu_area,
             g_config.font_size, g_config.power_font_size,
             g_config.item_spacing, g_config.system_colors, g_config.cpu_color,
             g_config.gpu_color, g_config.ane_color, g_config.mem_color,
