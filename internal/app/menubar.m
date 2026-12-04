@@ -1230,7 +1230,19 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
       NSFontAttributeName : pf,
       NSForegroundColorAttributeName : statusTextColor()
     };
-    textW = [wattStr sizeWithAttributes:wattAttrs].width;
+    // Reserve room for the widest value seen so far (at least two integer
+    // digits) so the status item does not resize when the reading crosses
+    // 9 -> 10 W. Digits are monospaced, so only their count matters.
+    static NSUInteger wattIntDigits = 2;
+    NSUInteger intDigits = wattStr.length > 5 ? wattStr.length - 5 : 1;
+    if (intDigits > wattIntDigits)
+      wattIntDigits = intDigits;
+    NSString *widest = [NSString
+        stringWithFormat:@" %@.0W ",
+                         [@"" stringByPaddingToLength:wattIntDigits
+                                           withString:@"0"
+                                      startingAtIndex:0]];
+    textW = [widest sizeWithAttributes:wattAttrs].width;
   }
 
   // Temperature as one large number, with up to two fan speeds stacked in a
@@ -1365,7 +1377,9 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
     // Vertically center the text
     NSSize textSize = [wattStr sizeWithAttributes:wattAttrs];
     CGFloat ty = (h - textSize.height) / 2.0 - 1; // -1 optical adjustment
-    [wattStr drawAtPoint:NSMakePoint(x, ty) withAttributes:wattAttrs];
+    // Right-align within the reserved width
+    [wattStr drawAtPoint:NSMakePoint(x + textW - textSize.width, ty)
+          withAttributes:wattAttrs];
   }
 
   [img unlockFocus];
