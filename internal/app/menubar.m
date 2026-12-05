@@ -597,7 +597,6 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) NSStatusItem *statusItem;
 @property(strong, nonatomic) MactopRow *modelItem;
 @property(strong, nonatomic) MactopRow *cpuUsageItem;
-@property(strong, nonatomic) MactopRow *cpuEffectiveItem;
 @property(strong, nonatomic) MactopRow *cpuEClusterItem;
 @property(strong, nonatomic) MactopRow *cpuPClusterItem;
 @property(strong, nonatomic) MactopRow *cpuSClusterItem;
@@ -1250,13 +1249,22 @@ static NSImage *barIcon(NSString *label, CGFloat pointSize) {
 // That is for a level rather than a rate: memory in use is how full
 // something is, and a bar growing sideways next to the CPU and GPU bars read
 // as one more load.
+//
+// With partCount > 1 the bar area holds that many bars side by side, each
+// with its own value in parts and, when partsBase is set, its own lighter
+// second value. That is the CPU without its cores split out: one bar per
+// cluster, as one figure for cores of different kinds says little.
 typedef struct {
   double pct;
   const double *cores;
   BOOL area;
   BOOL upward;
+  int partCount;
+  const double *parts;
+  const double *partsBase;
 } bar_base_t;
-static const bar_base_t kNoBarBase = {-1, NULL, NO, NO};
+static const bar_base_t kNoBarBase = {-1, NULL, NO, NO, 0, NULL, NULL};
+static const CGFloat kBarPartGap = 2;
 
 static CGFloat barFillLength(double pct, CGFloat full) {
   if (pct <= 0)
@@ -1354,59 +1362,76 @@ static void drawHBar(NSString *label, double pct, NSColor *color, CGFloat x,
       }
     }
   } else {
-    [statusBarTrackColor() set];
-    NSBezierPath *track =
-        [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(bx, barY, barW, barH)
-                                        xRadius:2
-                                        yRadius:2];
-    [track fill];
-
-    if (base.area && base.pct >= 0) {
-      CGFloat areaW = barFillLength(base.pct, barW);
-      double ratio = base.pct > 0 ? pct / base.pct : 0;
-      CGFloat areaH = barFillLength(ratio * 100.0, barH);
-      if (areaW > 0 && areaH > 0) {
-        [NSGraphicsContext saveGraphicsState];
-        [track addClip];
-        [statusBarFillColor(color) set];
-        NSRectFillUsingOperation(NSMakeRect(bx, barY, areaW, areaH),
-                                 NSCompositingOperationSourceOver);
-        [NSGraphicsContext restoreGraphicsState];
+    int parts = base.partCount > 1 && base.parts ? base.partCount : 1;
+    CGFloat fullW = barW, fullX = bx;
+    barW = (fullW - (parts - 1) * kBarPartGap) / parts;
+    for (int part = 0; part < parts; part++) {
+      bx = fullX + part * (barW + kBarPartGap);
+      if (parts > 1) {
+        double partPct = base.parts[part];
+        fill = (partPct / 100.0) * barW;
+        if (fill < 1.0 && partPct > 0)
+          fill = 1.0;
+        if (fill > barW)
+          fill = barW;
+        base.pct = base.partsBase ? base.partsBase[part] : -1;
       }
-      fill = 0;
-      base.pct = -1;
-    }
+      [statusBarTrackColor() set];
+      NSBezierPath *track =
+          [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(bx, barY, barW, barH)
+                                          xRadius:2
+                                          yRadius:2];
+      [track fill];
 
-    if (base.upward) {
-      CGFloat fillH = barFillLength(pct, barH);
-      if (fillH > 0) {
-        [NSGraphicsContext saveGraphicsState];
-        [track addClip];
-        [statusBarFillColor(color) set];
-        NSRectFillUsingOperation(NSMakeRect(bx, barY, barW, fillH),
-                                 NSCompositingOperationSourceOver);
-        [NSGraphicsContext restoreGraphicsState];
+      if (base.area && base.pct >= 0) {
+        CGFloat areaW = barFillLength(base.pct, barW);
+        double ratio = base.pct > 0 ? pct / base.pct : 0;
+        CGFloat areaH = barFillLength(ratio * 100.0, barH);
+        if (areaW > 0 && areaH > 0) {
+          [NSGraphicsContext saveGraphicsState];
+          [track addClip];
+          [statusBarFillColor(color) set];
+          NSRectFillUsingOperation(NSMakeRect(bx, barY, areaW, areaH),
+                                   NSCompositingOperationSourceOver);
+          [NSGraphicsContext restoreGraphicsState];
+        }
+        fill = 0;
+        base.pct = -1;
       }
-      fill = 0;
-    }
 
-    CGFloat baseFill = barFillLength(base.pct, barW);
-    if (baseFill > 0) {
-      [statusBarBaseFillColor(color) set];
-      [[NSBezierPath
-          bezierPathWithRoundedRect:NSMakeRect(bx, barY, baseFill, barH)
-                            xRadius:2
-                            yRadius:2] fill];
-    }
+      if (base.upward) {
+        CGFloat fillH = barFillLength(pct, barH);
+        if (fillH > 0) {
+          [NSGraphicsContext saveGraphicsState];
+          [track addClip];
+          [statusBarFillColor(color) set];
+          NSRectFillUsingOperation(NSMakeRect(bx, barY, barW, fillH),
+                                   NSCompositingOperationSourceOver);
+          [NSGraphicsContext restoreGraphicsState];
+        }
+        fill = 0;
+      }
 
-    if (fill > 0) {
-      [statusBarFillColor(color) set];
-      NSBezierPath *bar = [NSBezierPath
-          bezierPathWithRoundedRect:NSMakeRect(bx, barY, fill, barH)
-                            xRadius:2
-                            yRadius:2];
-      [bar fill];
+      CGFloat baseFill = barFillLength(base.pct, barW);
+      if (baseFill > 0) {
+        [statusBarBaseFillColor(color) set];
+        [[NSBezierPath
+            bezierPathWithRoundedRect:NSMakeRect(bx, barY, baseFill, barH)
+                              xRadius:2
+                              yRadius:2] fill];
+      }
+
+      if (fill > 0) {
+        [statusBarFillColor(color) set];
+        NSBezierPath *bar = [NSBezierPath
+            bezierPathWithRoundedRect:NSMakeRect(bx, barY, fill, barH)
+                              xRadius:2
+                              yRadius:2];
+        [bar fill];
+      }
     }
+    bx = fullX;
+    barW = fullW;
   }
 
   if (showPercent) {
@@ -1486,7 +1511,31 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
   // Split CPU bar: as wide as its cores need.
   BOOL splitCores = g_config.show_cpu && g_config.show_cpu_cores &&
                     cores != NULL && coreCount > 0;
-  CGFloat cpuBarW = splitCores ? coreBarWidth(coreCount) : barW;
+  // Without the split the CPU gets one bar per cluster instead of one for
+  // the whole chip. Cores are listed efficiency, performance, super.
+  double clusterShown[3] = {0, 0, 0}, clusterBase[3] = {0, 0, 0};
+  int clusterBars = 0;
+  if (g_config.show_cpu && !splitCores && cores != NULL && coreCount > 0 &&
+      g_coreClusters[0] + g_coreClusters[1] + g_coreClusters[2] == coreCount) {
+    for (int c = 0, first = 0; c < 3; first += g_coreClusters[c], c++) {
+      if (g_coreClusters[c] <= 0)
+        continue;
+      double shown = 0, plain = 0;
+      for (int i = first; i < first + g_coreClusters[c]; i++) {
+        shown += cores[i];
+        plain += coresBase ? coresBase[i] : 0;
+      }
+      clusterShown[clusterBars] = shown / g_coreClusters[c];
+      clusterBase[clusterBars] = plain / g_coreClusters[c];
+      clusterBars++;
+    }
+    if (clusterBars < 2)
+      clusterBars = 0;
+  }
+  CGFloat cpuBarW = splitCores ? coreBarWidth(coreCount)
+                    : clusterBars > 0
+                          ? clusterBars * barW + (clusterBars - 1) * kBarPartGap
+                          : barW;
   CGFloat cpuBarH = barH;
   CGFloat cpuSectionW = labelW + cpuBarW + percentW;
 
@@ -1624,7 +1673,9 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
   if (g_config.show_cpu) {
     drawHBar(@"C", cpu, cpuColor(), x, (h - cpuBarH) / 2.0, cpuBarW, cpuBarH,
              g_config.show_percent, cores, splitCores ? coreCount : 0,
-             (bar_base_t){cpuBase, splitCores ? coresBase : NULL, NO});
+             (bar_base_t){cpuBase, splitCores ? coresBase : NULL, NO, NO,
+                          clusterBars, clusterShown,
+                          coresBase ? clusterBase : NULL});
     x += cpuSectionW + gap;
   }
   if (g_config.show_gpu) {
@@ -3077,8 +3128,6 @@ static void buildMenu(void) {
 
     MactopRow *cpuHeader = makeHeaderItem(localize(@"Menu_CPU"));
     g_delegate.cpuUsageItem = makeMetricItem(localize(@"Menu_Usage"), dash);
-    g_delegate.cpuEffectiveItem =
-        makeMetricItem(localize(@"Menu_Effective"), dash);
     g_delegate.cpuEClusterItem =
         makeMetricItem(localize(@"Menu_ECluster"), dash);
     g_delegate.cpuPClusterItem =
@@ -3244,7 +3293,7 @@ static void buildMenu(void) {
     g_panelColumns = @[
       @[
         @[
-          cpuHeader, g_delegate.cpuUsageItem, g_delegate.cpuEffectiveItem,
+          cpuHeader, g_delegate.cpuUsageItem,
           g_delegate.cpuEClusterItem, g_delegate.cpuPClusterItem,
           g_delegate.cpuSClusterItem
         ],
@@ -3458,11 +3507,12 @@ static BOOL aneIsOn(const menubar_metrics_t *m) {
   return !g_aneWattsSeen && m->ane_percent > 0;
 }
 
-// A cluster's row: its clock and its effective usage. The "Effective" row
-// above is the average over all cores, so it is the average of these
-// weighted by the clusters' core counts. Plain usage was shown here too, but
-// "4608 MHz \u00B7 100.0/100.0%" does not fit the column, and of the two it
-// is the effective figure that the clock beside it explains.
+// A cluster's row: its clock and its effective usage. Effective usage is
+// given per cluster only. Averaged over the whole chip it counts a core of
+// one kind the same as a core of another, and when it is low only these
+// rows say which cluster is idling or running slow. Plain usage was shown
+// here too, but "4608 MHz \u00B7 100.0/100.0%" does not fit the column, and
+// of the two it is the effective figure that the clock beside it explains.
 static NSString *clusterRowValue(int freqMHz, double effective) {
   return [NSString
       stringWithFormat:@"%d MHz \u00B7 %.1f%%", freqMHz, effective];
@@ -3784,10 +3834,6 @@ static void updateFanOverlay(void) {
     [v setTwoToneLabel:localize(@"Menu_Usage")
                  value:[NSString
                            stringWithFormat:@"%.1f%%", metrics.cpu_percent]];
-    v = (MactopMetricView *)self.cpuEffectiveItem.view;
-    [v setTwoToneLabel:localize(@"Menu_Effective")
-                 value:[NSString stringWithFormat:@"%.1f%%",
-                                                  metrics.cpu_effective_percent]];
     // E-Cluster: hide when e_core_count is 0 (M5+ has no E-cores)
     if (metrics.e_core_count > 0) {
       self.cpuEClusterItem.hidden = NO;
