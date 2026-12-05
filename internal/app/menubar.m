@@ -608,6 +608,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *tempSItem;
 @property(strong, nonatomic) MactopRow *tempGpuItem;
 @property(strong, nonatomic) MactopRow *tempSsdItem;
+@property(strong, nonatomic) MactopRow *tempDisplayItem;
 @property(strong, nonatomic) MactopRow *gpuUsageItem;
 @property(strong, nonatomic) MactopRow *gpuEffectiveItem;
 @property(strong, nonatomic) MactopRow *gpuTflopsItem;
@@ -3099,11 +3100,14 @@ static void buildMenu(void) {
     g_delegate.tempSItem = makeMetricItem(localize(@"Menu_SCluster"), dash);
     g_delegate.tempGpuItem = makeMetricItem(withColon(@"Menu_GPU"), dash);
     g_delegate.tempSsdItem = makeMetricItem(@"SSD:", dash);
+    g_delegate.tempDisplayItem =
+        makeMetricItem(withColon(@"TempCategory_Display"), dash);
     // Until a sample brings their temperatures.
     g_delegate.tempEItem.hidden = YES;
     g_delegate.tempPItem.hidden = YES;
     g_delegate.tempSItem.hidden = YES;
     g_delegate.tempSsdItem.hidden = YES;
+    g_delegate.tempDisplayItem.hidden = YES;
 
     MactopRow *gpuHeader = makeHeaderItem(localize(@"Menu_GPU"));
     g_delegate.gpuUsageItem = makeMetricItem(localize(@"Menu_Usage"), dash);
@@ -3247,7 +3251,8 @@ static void buildMenu(void) {
         @[
           g_delegate.thermalHeaderItem, g_delegate.tempCpuItem,
           g_delegate.tempEItem, g_delegate.tempPItem, g_delegate.tempSItem,
-          g_delegate.tempGpuItem, g_delegate.tempSsdItem
+          g_delegate.tempGpuItem, g_delegate.tempSsdItem,
+          g_delegate.tempDisplayItem
         ],
         @[
           g_delegate.fanHeaderItem, g_delegate.fan0Item, g_delegate.fan1Item,
@@ -3828,7 +3833,11 @@ static void updateFanOverlay(void) {
       @"e" : @[ self.tempEItem, localize(@"Menu_ECluster") ],
       @"p" : @[ self.tempPItem, localize(@"Menu_PCluster") ],
       @"s" : @[ self.tempSItem, localize(@"Menu_SCluster") ],
-      @"ssd" : @[ self.tempSsdItem, @"SSD:" ]
+      @"ssd" : @[ self.tempSsdItem, @"SSD:" ],
+      @"display" : @[
+        self.tempDisplayItem,
+        [NSString stringWithFormat:@"%@:", localize(@"TempCategory_Display")]
+      ]
     };
     for (NSString *groupID in tempRows)
       ((MactopRow *)tempRows[groupID][0]).hidden = YES;
