@@ -66,6 +66,16 @@ typedef struct {
   char temp_group_id[6][8];
   double temp_group_avg[6];
   double temp_group_max[6];
+  int mem_pressure_level;
+  double mem_pressure_percent;
+  char mem_pressure_state[24];
+  int battery_present;
+  double battery_watts;
+  char disk_name[32];
+  double disk_free_gb;
+  double disk_total_gb;
+  int net_link_kind;
+  char net_link_text[48];
 } menubar_metrics_t;
 
 // Config passed from Go
@@ -613,18 +623,22 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *gpuTflopsItem;
 @property(strong, nonatomic) MactopRow *memUsageItem;
 @property(strong, nonatomic) MactopRow *memSwapItem;
+@property(strong, nonatomic) MactopRow *memPressureItem;
 @property(strong, nonatomic) MactopRow *dramBwItem;
 @property(strong, nonatomic) MactopRow *netItem;
 @property(strong, nonatomic) MactopRow *netOutItem;
+@property(strong, nonatomic) MactopRow *netLinkItem;
 @property(strong, nonatomic) MactopRow *rdmaItem;
 @property(strong, nonatomic) MactopRow *diskItem;
 @property(strong, nonatomic) MactopRow *diskWriteItem;
+@property(strong, nonatomic) MactopRow *diskFreeItem;
 @property(strong, nonatomic) MactopRow *powerTotalItem;
 @property(strong, nonatomic) MactopRow *powerPackageItem;
 @property(strong, nonatomic) MactopRow *powerCpuItem;
 @property(strong, nonatomic) MactopRow *powerGpuItem;
 @property(strong, nonatomic) MactopRow *powerAneItem;
 @property(strong, nonatomic) MactopRow *powerDramItem;
+@property(strong, nonatomic) MactopRow *powerBatteryItem;
 @property(strong, nonatomic) MactopRow *cpuESparkItem;
 @property(strong, nonatomic) MactopRow *cpuPSparkItem;
 @property(strong, nonatomic) MactopRow *cpuSSparkItem;
@@ -3180,16 +3194,22 @@ static void buildMenu(void) {
     MactopRow *memHeader = makeHeaderItem(localize(@"Menu_MEMORY"));
     g_delegate.memUsageItem = makeMetricItem(localize(@"Menu_RAM"), dash);
     g_delegate.memSwapItem = makeMetricItem(localize(@"Menu_Swap"), dash);
+    g_delegate.memPressureItem =
+        makeMetricItem(withColon(@"Info_MemoryPressure"), dash);
     g_delegate.dramBwItem = makeMetricItem(localize(@"Menu_DRAMBW"), dash);
 
     MactopRow *netHeader = makeHeaderItem(localize(@"Menu_NETWORK"));
     g_delegate.netItem = makeMetricItem(netDownLabel(), dash);
     g_delegate.netOutItem = makeMetricItem(netUpLabel(), dash);
+    g_delegate.netLinkItem = makeMetricItem(withColon(@"Info_WiFi"), dash);
+    g_delegate.netLinkItem.hidden = YES;
     g_delegate.rdmaItem = makeMetricItem(localize(@"Menu_RDMA"), dash);
 
     MactopRow *diskHeader = makeHeaderItem(localize(@"Menu_DISK"));
     g_delegate.diskItem = makeMetricItem(localize(@"Menu_Read"), dash);
     g_delegate.diskWriteItem = makeMetricItem(localize(@"Menu_Write"), dash);
+    g_delegate.diskFreeItem = makeMetricItem(localize(@"Menu_Free"), dash);
+    g_delegate.diskFreeItem.hidden = YES;
 
     MactopRow *powerHeader = makeHeaderItem(localize(@"Menu_POWER"));
     g_delegate.powerTotalItem = makeMetricItem(localize(@"Menu_Total"), dash);
@@ -3199,6 +3219,9 @@ static void buildMenu(void) {
     g_delegate.powerGpuItem = makeMetricItem(withColon(@"Menu_GPU"), dash);
     g_delegate.powerAneItem = makeMetricItem(withColon(@"Overlay_ANE"), dash);
     g_delegate.powerDramItem = makeMetricItem(withColon(@"Overlay_DRAM"), dash);
+    g_delegate.powerBatteryItem =
+        makeMetricItem(withColon(@"Info_Battery"), dash);
+    g_delegate.powerBatteryItem.hidden = YES;
 
     g_delegate.fanHeaderItem = makeHeaderItem(localize(@"Menu_FANS"));
     NSString * (^fanLabel)(int) = ^(int index) {
@@ -3328,19 +3351,23 @@ static void buildMenu(void) {
         ],
         @[
           memHeader, g_delegate.memUsageItem, g_delegate.memSwapItem,
-          g_delegate.dramBwItem
+          g_delegate.memPressureItem, g_delegate.dramBwItem
         ],
-        @[ diskHeader, g_delegate.diskItem, g_delegate.diskWriteItem ]
+        @[
+          diskHeader, g_delegate.diskItem, g_delegate.diskWriteItem,
+          g_delegate.diskFreeItem
+        ]
       ],
       @[
         @[
           powerHeader, g_delegate.powerTotalItem, g_delegate.powerPackageItem,
           g_delegate.powerCpuItem, g_delegate.powerGpuItem,
-          g_delegate.powerAneItem, g_delegate.powerDramItem
+          g_delegate.powerAneItem, g_delegate.powerDramItem,
+          g_delegate.powerBatteryItem
         ],
         @[
           netHeader, g_delegate.netItem, g_delegate.netOutItem,
-          g_delegate.rdmaItem
+          g_delegate.netLinkItem, g_delegate.rdmaItem
         ]
       ]
     ];
@@ -3538,6 +3565,32 @@ static NSString *panelWatts(double watts) {
   if (watts < 0.9995)
     return [NSString stringWithFormat:@"%.0f mW", MAX(0.0, watts) * 1000.0];
   return [NSString stringWithFormat:@"%.2f W", watts];
+}
+
+// A volume's size as Finder gives it: decimal units, terabytes from a
+// thousand gigabytes up.
+static NSString *panelDiskSize(double gb) {
+  if (gb >= 999.5)
+    return [NSString stringWithFormat:@"%.2f TB", gb / 1000.0];
+  return [NSString stringWithFormat:@"%.0f GB", gb];
+}
+
+// "macOS 27.2" for the panel's header, read once: it cannot change while the
+// worker runs.
+static NSString *panelSystemVersion(void) {
+  static NSString *text;
+  if (!text) {
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    text = v.patchVersion > 0
+               ? [NSString stringWithFormat:@"macOS %ld.%ld.%ld",
+                                            (long)v.majorVersion,
+                                            (long)v.minorVersion,
+                                            (long)v.patchVersion]
+               : [NSString stringWithFormat:@"macOS %ld.%ld",
+                                            (long)v.majorVersion,
+                                            (long)v.minorVersion];
+  }
+  return text;
 }
 
 static int fastestFanRpm(const menubar_metrics_t *m, int limit) {
@@ -3839,7 +3892,8 @@ static void updateFanOverlay(void) {
     }
     [coreStr appendFormat:@" + %dGPU", metrics.gpu_core_count];
     mv.label.stringValue = [NSString
-        stringWithFormat:@"%s  (%@)", metrics.model_name, coreStr];
+        stringWithFormat:@"%s  (%@) \u00B7 %@", metrics.model_name, coreStr,
+                         panelSystemVersion()];
     g_panelUptime.attributedStringValue =
         panelUptimeText(systemUptimeSeconds());
 
@@ -3949,6 +4003,20 @@ static void updateFanOverlay(void) {
     [v setTwoToneLabel:localize(@"Menu_Swap")
                  value:[NSString stringWithFormat:@"%.1f / %.1f GB", swapUsedGB,
                                                   swapTotalGB]];
+    // The state is the kernel's word; the percentage is how much of memory is
+    // not free for the taking, which is what Activity Monitor's graph follows.
+    NSString *pressureState =
+        [NSString stringWithUTF8String:metrics.mem_pressure_state] ?: @"";
+    v = (MactopMetricView *)self.memPressureItem.view;
+    [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Info_MemoryPressure")]
+                 value:pressureState.length > 0
+                           ? [NSString
+                                 stringWithFormat:@"%@ \u00B7 %.0f%%",
+                                                  pressureState,
+                                                  metrics.mem_pressure_percent]
+                           : [NSString
+                                 stringWithFormat:@"%.0f%%",
+                                                  metrics.mem_pressure_percent]];
     v = (MactopMetricView *)self.dramBwItem.view;
     [v setTwoToneLabel:localize(@"Menu_DRAMBW")
                  value:[NSString
@@ -3963,6 +4031,18 @@ static void updateFanOverlay(void) {
     v = (MactopMetricView *)self.netOutItem.view;
     [v setTwoToneLabel:netUpLabel()
                  value:formatThroughput(metrics.net_out_bytes_per_sec)];
+    // Which link carries the traffic, and how fast it is negotiated.
+    self.netLinkItem.hidden = metrics.net_link_kind == 0;
+    if (metrics.net_link_kind != 0) {
+      v = (MactopMetricView *)self.netLinkItem.view;
+      [v setTwoToneLabel:[NSString
+                             stringWithFormat:@"%@:",
+                                              localize(metrics.net_link_kind == 1
+                                                           ? @"Info_Ethernet"
+                                                           : @"Info_WiFi")]
+                   value:[NSString stringWithUTF8String:metrics.net_link_text]
+                             ?: @""];
+    }
     v = (MactopMetricView *)self.rdmaItem.view;
     [v setTwoToneLabel:localize(@"Menu_RDMA")
                  value:[NSString stringWithUTF8String:metrics.rdma_status]];
@@ -3974,6 +4054,17 @@ static void updateFanOverlay(void) {
     [v setTwoToneLabel:localize(@"Menu_Write")
                  value:formatThroughput(metrics.disk_write_kb_per_sec *
                                         1024.0)];
+
+    self.diskFreeItem.hidden = metrics.disk_total_gb <= 0;
+    if (metrics.disk_total_gb > 0) {
+      v = (MactopMetricView *)self.diskFreeItem.view;
+      [v setTwoToneLabel:localize(@"Menu_Free")
+                   value:[NSString
+                             stringWithFormat:@"%@ / %@",
+                                              panelDiskSize(metrics.disk_free_gb),
+                                              panelDiskSize(
+                                                  metrics.disk_total_gb)]];
+    }
 
     v = (MactopMetricView *)self.powerTotalItem.view;
     [v setTwoToneLabel:localize(@"Menu_Total")
@@ -3993,6 +4084,17 @@ static void updateFanOverlay(void) {
     v = (MactopMetricView *)self.powerDramItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Overlay_Memory")]
                  value:panelWatts(metrics.dram_watts)];
+
+    // Only the power into or out of the battery: its charge is in the
+    // system's own battery item, a few icons away.
+    self.powerBatteryItem.hidden = !metrics.battery_present;
+    if (metrics.battery_present) {
+      double bw = metrics.battery_watts;
+      NSString *sign = bw > 0.005 ? @"+" : (bw < -0.005 ? @"\u2212" : @"");
+      v = (MactopMetricView *)self.powerBatteryItem.view;
+      [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Info_Battery")]
+                   value:[sign stringByAppendingString:panelWatts(fabs(bw))]];
+    }
 
     // Fan data — show/hide individual items based on count
     MactopRow *fanItems[4] = {self.fan0Item, self.fan1Item, self.fan2Item, self.fan3Item};

@@ -379,6 +379,7 @@ Menu_GPUArea = "GPU बार को क्षेत्र के रूप म�
 Menu_GPUAreaHint = "चौड़ाई उपयोग है, ऊँचाई वर्तमान / अधिकतम आवृत्ति है"
 Menu_BarOrder = "बार आइटम क्रम:"
 Menu_Read = "पठन:"
+Menu_Free = "खाली:"
 Menu_Write = "लेखन:"
 Menu_Download = "डाउनलोड:"
 Menu_Upload = "अपलोड:"

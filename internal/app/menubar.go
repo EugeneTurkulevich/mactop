@@ -59,6 +59,16 @@ typedef struct {
     char temp_group_id[6][8];
     double temp_group_avg[6];
     double temp_group_max[6];
+    int mem_pressure_level;
+    double mem_pressure_percent;
+    char mem_pressure_state[24];
+    int battery_present;
+    double battery_watts;
+    char disk_name[32];
+    double disk_free_gb;
+    double disk_total_gb;
+    int net_link_kind;
+    char net_link_text[48];
 } menubar_metrics_t;
 
 typedef struct {
@@ -128,6 +138,85 @@ type MenuBarMetricsPayload struct {
 	// Present only in the samples that read the full sensor list; the worker
 	// keeps showing the last ones in between.
 	TempGroups []MenuBarTempGroup `json:"temp_groups,omitempty"`
+	// What changes slowly; read by the sender one sample in five.
+	Slow MenuBarSlowInfo `json:"slow"`
+}
+
+// MenuBarSlowInfo is what the panel shows that neither changes by the second
+// nor comes with the metrics sample: each is a system call of its own.
+type MenuBarSlowInfo struct {
+	// Power into the battery in watts: above zero while it charges, below
+	// while it runs the machine. Its charge is not sent: the system's own
+	// battery item shows that right beside this one.
+	BatteryPresent bool    `json:"battery_present"`
+	BatteryWatts   float64 `json:"battery_watts"`
+	// The startup volume.
+	DiskName    string  `json:"disk_name"`
+	DiskFreeGB  float64 `json:"disk_free_gb"`
+	DiskTotalGB float64 `json:"disk_total_gb"`
+	// The link the machine is on: 1 Ethernet, 2 Wi-Fi, 0 none found.
+	NetLinkKind int    `json:"net_link_kind"`
+	NetLinkText string `json:"net_link_text"`
+}
+
+var (
+	menubarSlowInfo MenuBarSlowInfo
+	menubarSlowTick int
+)
+
+// currentMenuBarSlowInfo returns the slow figures, reading them afresh one
+// call in five.
+func currentMenuBarSlowInfo() MenuBarSlowInfo {
+	menubarSlowTick++
+	if menubarSlowTick%5 != 1 {
+		return menubarSlowInfo
+	}
+	info := MenuBarSlowInfo{}
+	if bat := GetBatteryInfo(); bat.Present {
+		info.BatteryPresent = true
+		info.BatteryWatts = bat.PowerWatts
+	}
+	if volumes := getVolumes(); len(volumes) > 0 {
+		info.DiskName = volumes[0].Name
+		info.DiskFreeGB = volumes[0].Available
+		info.DiskTotalGB = volumes[0].Total
+	}
+	info.NetLinkKind, info.NetLinkText = menubarNetLink(GetEthernetLinkInfo(), GetWiFiLinkInfo())
+	menubarSlowInfo = info
+	return info
+}
+
+// menubarNetLink picks the link to name in the panel: a wired one that is up
+// before Wi-Fi, as the system routes.
+func menubarNetLink(ethernet []EthernetLinkInfo, wifi *WiFiLinkInfo) (int, string) {
+	for _, eth := range ethernet {
+		if eth.LinkUp && eth.LinkSpeedMbps > 0 && (wifi == nil || eth.Name != wifi.InterfaceName) {
+			return 1, fmt.Sprintf("%s \u00B7 %s", FormatLinkSpeed(eth.LinkSpeedMbps), eth.Name)
+		}
+	}
+	if wifi != nil && wifi.IsConnected {
+		generation := wifi.WiFiGeneration
+		if generation == "" {
+			generation = wifi.PHYMode
+		}
+		return 2, fmt.Sprintf("%s \u00B7 %d Mbps", generation, wifi.TxRateMbps)
+	}
+	return 0, ""
+}
+
+// copyToCChars copies s into a C char array, cut to fit and terminated.
+func copyToCChars(dst []C.char, s string) {
+	if len(dst) == 0 {
+		return
+	}
+	b := []byte(s)
+	if len(b) > len(dst)-1 {
+		b = b[:len(dst)-1]
+	}
+	for i, c := range b {
+		dst[i] = C.char(c)
+	}
+	dst[len(b)] = 0
 }
 
 // MenuBarTempGroup is the temperature of one part of the machine: the mean
@@ -460,6 +549,16 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	cm.ane_percent = C.double(aneUtilizationPercent(p.CPUMetrics))
 
 	cm.mem_used_bytes = C.ulonglong(p.MemMetrics.Used)
+	cm.mem_pressure_level = C.int(p.MemMetrics.PressureLevel)
+	cm.mem_pressure_percent = C.double(p.MemMetrics.PressureApprox)
+	copyToCChars(cm.mem_pressure_state[:], p.MemMetrics.PressureState)
+	cm.battery_present = C.int(boolToInt(&p.Slow.BatteryPresent, 0))
+	cm.battery_watts = C.double(p.Slow.BatteryWatts)
+	copyToCChars(cm.disk_name[:], p.Slow.DiskName)
+	cm.disk_free_gb = C.double(p.Slow.DiskFreeGB)
+	cm.disk_total_gb = C.double(p.Slow.DiskTotalGB)
+	cm.net_link_kind = C.int(p.Slow.NetLinkKind)
+	copyToCChars(cm.net_link_text[:], p.Slow.NetLinkText)
 	cm.mem_total_bytes = C.ulonglong(p.MemMetrics.Total)
 	cm.swap_used_bytes = C.ulonglong(p.MemMetrics.SwapUsed)
 	cm.swap_total_bytes = C.ulonglong(p.MemMetrics.SwapTotal)
@@ -639,6 +738,7 @@ func pushMenuBarMetricsToWorker(sm SocMetrics, cpuMetrics CPUMetrics, gpuMetrics
 		RDMAStatus:     rdmaStatus,
 		TotalPower:     sm.TotalPower,
 		TempGroups:     menubarTempGroups(cpuMetrics.TempSensors, sysInfo),
+		Slow:           currentMenuBarSlowInfo(),
 	}
 
 	if err := menubarMetricsEncoder.Encode(payload); err != nil {
