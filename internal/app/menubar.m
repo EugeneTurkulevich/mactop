@@ -1759,25 +1759,6 @@ static void historyLineAdd(history_line_t *line, double t, double v) {
   line->count++;
 }
 
-// Peak of a series over (from, to]; its value at `to` when no sample falls
-// in that span.
-static double historyPeak(int series, double from, double to) {
-  double peak = 0;
-  int n = 0;
-  for (int i = g_historyCount - 1; i >= 0; i--) {
-    int slot = historySlot(i);
-    if (g_historyTime[slot] > to)
-      continue;
-    if (g_historyTime[slot] <= from)
-      break;
-    double v = g_history[series][slot];
-    if (n == 0 || v > peak)
-      peak = v;
-    n++;
-  }
-  return n > 0 ? peak : historyValueAt(series, to);
-}
-
 // Width in pixels of the span of time one point of a dense graph stands for.
 static const CGFloat kHistoryBucketPx = 3;
 
@@ -1820,72 +1801,111 @@ static CGFloat historyAxisOffset(history_axis_t axis, double t) {
                                 (axis.window - axis.detail);
 }
 
+// The span of time a sample falls in, for spans `bucket` seconds long. The
+// spans are aligned to absolute time, so a sample stays in the same one as
+// the graph scrolls.
+static long historyBucketOf(int i, double bucket) {
+  return (long)floor(g_historyTime[historySlot(i)] / bucket);
+}
+
+// Samples first..last of a series reduced to one per span of time, ending
+// at `to`. Largest-Triangle-Three-Buckets: from each span the sample is kept
+// that makes the largest triangle with the one kept before it and the mean
+// of the span after it. That is the sample which stands out most from its
+// surroundings, upwards or downwards, so the peaks and the dips both
+// survive, and where nothing stands out the line stays level instead of
+// riding the top of the noise. Every point is a real sample at its own
+// time; nothing is averaged or moved.
+static void historyLineReduce(int series, int first, int last, double bucket,
+                              double to, history_line_t *line) {
+  double endV = historyValueAt(series, to);
+  int slot = historySlot(first);
+  double at = g_historyTime[slot], av = g_history[series][slot];
+  historyLineAdd(line, at, av);
+  int start = first + 1;
+  while (start <= last) {
+    long index = historyBucketOf(start, bucket);
+    int stop = start + 1;
+    while (stop <= last && historyBucketOf(stop, bucket) == index)
+      stop++;
+    // The far corner of the triangle: the mean of the next span, or the end
+    // of the stretch after the last one.
+    double ct = to, cv = endV;
+    if (stop <= last) {
+      long nextIndex = historyBucketOf(stop, bucket);
+      double sumT = 0, sumV = 0;
+      int n = 0;
+      for (int j = stop; j <= last && historyBucketOf(j, bucket) == nextIndex;
+           j++) {
+        int s = historySlot(j);
+        sumT += g_historyTime[s];
+        sumV += g_history[series][s];
+        n++;
+      }
+      ct = sumT / n;
+      cv = sumV / n;
+    }
+    double best = -1, bt = at, bv = av;
+    for (int j = start; j < stop; j++) {
+      int s = historySlot(j);
+      double t = g_historyTime[s], v = g_history[series][s];
+      double area = fabs((at - ct) * (v - av) - (at - t) * (cv - av));
+      if (area > best) {
+        best = area;
+        bt = t;
+        bv = v;
+      }
+    }
+    historyLineAdd(line, bt, bv);
+    at = bt;
+    av = bv;
+    start = stop;
+  }
+  historyLineAdd(line, to, endV);
+}
+
 // Points of one series over (from, to] for a stretch of plot `width` pixels
-// wide, ending exactly at `to`. While the samples are sparse each is a
-// point, and the stretch ends at the interpolated value at `to`. Once there
-// are more samples than pixels, a long window turns every small swing into
-// a spike a pixel wide and the graph into noise, so the samples are reduced
-// to one point per span of time a few pixels wide. The point is the peak of
-// the span, not its mean: what one looks for on a long window is how high
-// the metric went, and a mean hides a short burst. The stretch ends at the
-// peak of the last such span. The spans are aligned to absolute time, so a
-// point does not change as the graph scrolls. With `leadIn` the one sample before
-// `from` is kept, so the line enters from the left edge instead of starting
-// in mid-air.
+// wide, ending exactly at the interpolated value at `to`. While the samples
+// are sparse each is a point. Once there are more samples than pixels, a
+// long window turns every small swing into a spike a pixel wide and the
+// graph into noise, so the samples are reduced to one per span of time a
+// few pixels wide; see historyLineReduce. With `leadIn` the one sample
+// before `from` is kept, so the line enters from the left edge instead of
+// starting in mid-air.
 static void historyLineStretch(int series, double from, double to,
                                CGFloat width, BOOL leadIn,
                                history_line_t *line) {
   if (to <= from || width <= 0)
     return;
-  int inside = 0;
+  int inside = 0, first = -1, last = -1;
   for (int i = 0; i < g_historyCount; i++) {
     double t = g_historyTime[historySlot(i)];
-    if (t > from && t <= to)
-      inside++;
-  }
-  BOOL reduce = inside > width * 1.5;
-  double bucket = (to - from) / width * kHistoryBucketPx;
-  long bucketIndex = 0;
-  double bucketPeak = 0;
-  int bucketCount = 0;
-
-  for (int i = 0; i < g_historyCount; i++) {
-    int slot = historySlot(i);
-    double t = g_historyTime[slot];
     if (t > to)
       break;
-    if (t <= from &&
-        !(leadIn && (i + 1 == g_historyCount ||
-                     g_historyTime[historySlot(i + 1)] > from)))
+    if (t > from)
+      inside++;
+    else if (!(leadIn && (i + 1 == g_historyCount ||
+                          g_historyTime[historySlot(i + 1)] > from)))
       continue;
-    double v = g_history[series][slot];
-    if (!reduce) {
-      historyLineAdd(line, t, v);
-      continue;
-    }
-    long index = (long)floor(t / bucket);
-    if (bucketCount > 0 && index != bucketIndex) {
-      double centre = (bucketIndex + 0.5) * bucket;
-      historyLineAdd(line, leadIn ? centre : MAX(centre, from),
-                     bucketPeak);
-      bucketCount = 0;
-    }
-    bucketIndex = index;
-    if (bucketCount == 0 || v > bucketPeak)
-      bucketPeak = v;
-    bucketCount++;
+    if (first < 0)
+      first = i;
+    last = i;
   }
-  // The span still filling gets no point of its own: it would sit at a
-  // centre the samples have not reached yet. The end of the stretch covers
-  // it instead.
-  historyLineAdd(line, to,
-                 reduce ? historyPeak(series, to - bucket, to)
-                        : historyValueAt(series, to));
+  if (first >= 0 && inside > width * 1.5) {
+    historyLineReduce(series, first, last,
+                      (to - from) / width * kHistoryBucketPx, to, line);
+    return;
+  }
+  for (int i = first; first >= 0 && i <= last; i++) {
+    int slot = historySlot(i);
+    historyLineAdd(line, g_historyTime[slot], g_history[series][slot]);
+  }
+  historyLineAdd(line, to, historyValueAt(series, to));
 }
 
 // Points of one series along the axis: the fitted stretch, then the detailed
 // one. Each is reduced on its own, so the detailed one stays sample by
-// sample while the rest is reduced to its peaks.
+// sample while the rest is thinned out.
 static void historyLine(int series, history_axis_t axis, history_line_t *line) {
   line->count = 0;
   if (g_historyCount == 0)
