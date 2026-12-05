@@ -535,6 +535,9 @@ func sensorGroupName(key string) string {
 			return group
 		}
 	}
+	if group := superCoreSensorGroup(key, cachedSystemInfo); group != "" {
+		return group
+	}
 	// Conditional: 's' = CPU S-Core on M5+ (has S-cores), SSD on M1-M4
 	if key[1] == 's' {
 		if cachedSystemInfo.SCoreCount > 0 {
@@ -546,6 +549,40 @@ func sensorGroupName(key string) string {
 		return group
 	}
 	return "Other"
+}
+
+// superCoreSensorGroup groups the keys whose second letter means something
+// else on chips with both performance and super cores (M5 Pro and Max) than
+// the table above says; "" for every other key and chip.
+//
+// Measured on an M5 Max by loading one part at a time (2026-12-05), as rise
+// over idle with the six super cores loaded, then with all eighteen:
+//
+//	Tp  +27..35 C, then +19..22 C  the super cores (the table: P-Core)
+//	Tm  +12.6 C,  then +18.6 C     the only group to rise further once the
+//	                               performance cores join in (the table: Memory)
+//	Ts  +10.7 C,  then +11.0 C     follows its neighbours whatever is loaded;
+//	                               two of its keys sit at 27-29 C throughout
+//	                               (the table: S-Core)
+//	Tf  mixed: some keys follow one cluster, some the other, and two read
+//	    98-100 C at all times (the table: P-Core)
+//
+// So Tp is the super cluster and Tm the performance cluster. Ts and Tf are
+// not cores of one kind and go to "Other" rather than into an average they
+// would distort. The base M5 was not measured and keeps the table.
+func superCoreSensorGroup(key string, sysInfo SystemInfo) string {
+	if sysInfo.SCoreCount <= 0 || sysInfo.PCoreCount <= 0 || len(key) < 2 {
+		return ""
+	}
+	switch key[1] {
+	case 'p':
+		return "CPU S-Core"
+	case 'm':
+		return "CPU P-Core"
+	case 's', 'f':
+		return "Other"
+	}
+	return ""
 }
 
 // getAppleSiliconSensorGroup is a helper to reduce cyclomatic complexity
