@@ -1472,7 +1472,10 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
   NSDictionary *wattAttrs = nil;
 
   if (g_config.show_power) {
-    wattStr = [NSString stringWithFormat:@"%.1fW", watts];
+    // Tenths up to 99.9 W, whole watts from 100 W: "123W" is no wider than
+    // "99.9W", so the status item keeps no room for a digit it rarely needs.
+    wattStr = watts < 99.95 ? [NSString stringWithFormat:@"%.1fW", watts]
+                            : [NSString stringWithFormat:@"%.0fW", watts];
     NSFont *pf = [NSFont monospacedDigitSystemFontOfSize:powerFontSize
                                                   weight:NSFontWeightMedium];
     wattAttrs = @{
