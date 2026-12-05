@@ -27,3 +27,46 @@ func TestMenubarNetLink(t *testing.T) {
 		}
 	}
 }
+
+func TestMenubarTopProcesses(t *testing.T) {
+	processes := []ProcessMetrics{
+		{PID: 30, CPU: 1, RSS: 500, GPU: 0},
+		{PID: 10, CPU: 9, RSS: 100, GPU: 0},
+		{PID: 20, CPU: 1, RSS: 900, GPU: 40},
+		{PID: 5, CPU: 0, RSS: 100, GPU: 0},
+	}
+	pids := func(list []ProcessMetrics) []int {
+		out := make([]int, len(list))
+		for i, p := range list {
+			out[i] = p.PID
+		}
+		return out
+	}
+	tests := []struct {
+		name         string
+		order, limit int
+		want         []int
+	}{
+		// Equal figures fall back to the PID, so idle rows keep their places.
+		{"cpu", menubarProcessByCPU, 4, []int{10, 20, 30, 5}},
+		{"memory", menubarProcessByMemory, 4, []int{20, 30, 5, 10}},
+		{"gpu", menubarProcessByGPU, 2, []int{20, 5}},
+		{"limit past the end", menubarProcessByCPU, 10, []int{10, 20, 30, 5}},
+	}
+	for _, tt := range tests {
+		got := pids(menubarTopProcesses(processes, tt.order, tt.limit))
+		if len(got) != len(tt.want) {
+			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tt.want[i] {
+				t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+				break
+			}
+		}
+	}
+	if processes[0].PID != 30 {
+		t.Errorf("the caller's slice was reordered")
+	}
+}

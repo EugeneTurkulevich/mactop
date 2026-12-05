@@ -91,6 +91,7 @@ typedef struct {
   int show_effective;
   int show_cpu_cores;
   int show_temp_fans;
+  int show_display_fps;
   int gpu_area;
   int font_size;
   int power_font_size;
@@ -110,13 +111,34 @@ extern void GoSaveMenuBarConfig(
                                 int showCPU, int showGPU, int showANE,
                                 int showMem, int showPower, int showPercent,
                                 int showEffective, int showCPUCores,
-                                int showTempFans, int gpuArea,
+                                int showTempFans, int showDisplayFPS,
+                                int gpuArea,
                                 int fontSize, int powerFontSize,
                                 int historyMinutes,
                                 int itemSpacing, int systemColors,
                                 const char *cpuHex, const char *gpuHex,
                                 const char *aneHex, const char *memHex,
                                 const char *labelHex);
+
+// One row of the panel's process list, as GoMenuBarProcesses fills it.
+typedef struct {
+  int pid;
+  double cpu_percent;
+  double gpu_percent;
+  unsigned long long rss_bytes;
+  char name[64];
+  char user[24];
+} menubar_proc_t;
+
+enum { ProcessByCPU = 0, ProcessByMemory = 1, ProcessByGPU = 2 };
+
+extern int GoMenuBarProcesses(menubar_proc_t *out, int limit, int order,
+                              double systemGPUPercent);
+
+// The display frame counter of displayfps.m.
+int startDisplayFPSCounter(void);
+void stopDisplayFPSCounter(void);
+unsigned int getDisplayFPS(void);
 
 // Global state
 static menubar_config_t g_config = {
@@ -131,6 +153,7 @@ static menubar_config_t g_config = {
     .show_effective = 0,
     .show_cpu_cores = 0,
     .show_temp_fans = 0,
+    .show_display_fps = 0,
     .gpu_area = 0,
     .font_size = 10,
     .power_font_size = 11,
@@ -225,6 +248,7 @@ static void refreshAllMenuColors(void);
 static void layoutPanel(void);
 static void closePanel(void);
 static NSString *historyHeaderTitle(void);
+static void syncDisplayFPSCounter(BOOL retry);
 
 // ---- Status item geometry ----
 // Bars have one fixed width. The per-core CPU bar is the exception: it gets a
@@ -621,6 +645,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *gpuUsageItem;
 @property(strong, nonatomic) MactopRow *gpuEffectiveItem;
 @property(strong, nonatomic) MactopRow *gpuTflopsItem;
+@property(strong, nonatomic) MactopRow *displayFPSItem;
 @property(strong, nonatomic) MactopRow *memUsageItem;
 @property(strong, nonatomic) MactopRow *memSwapItem;
 @property(strong, nonatomic) MactopRow *memPressureItem;
@@ -656,6 +681,8 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *fanSepItem;
 - (void)performMetricUpdate:(NSValue *)val;
 - (void)openSettings:(id)sender;
+- (void)showHistoryTab:(id)sender;
+- (void)showProcessTab:(id)sender;
 - (void)statusBarClicked:(id)sender;
 @end
 
@@ -680,6 +707,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong) NSButton *gpuAreaCheck;
 @property(strong) NSButton *coresCheck;
 @property(strong) NSButton *tempFansCheck;
+@property(strong) NSButton *displayFPSCheck;
 @property(strong) NSButton *systemColorsCheck;
 @property(strong) NSSlider *spacingSlider;
 @property(strong) NSTextField *spacingLabel;
@@ -908,6 +936,13 @@ static NSString *settingsHeaderTitle(NSString *key) {
                               width:leftW - indent];
   _gpuAreaCheck.toolTip = localize(@"Menu_GPUAreaHint");
   y += rowStep;
+  _displayFPSCheck = [self addCheckbox:@"Menu_ShowDisplayFPS"
+                                    to:view
+                                   atX:leftX
+                                     y:y
+                                 width:leftW];
+  _displayFPSCheck.toolTip = localize(@"Menu_DisplayFPSHint");
+  y += rowStep;
   CGFloat leftBottom = y;
 
   // --- Right column: size and spacing ---
@@ -1016,6 +1051,8 @@ static NSString *settingsHeaderTitle(NSString *key) {
       g_config.show_temp_fans ? NSControlStateValueOn : NSControlStateValueOff;
   _gpuAreaCheck.state =
       g_config.gpu_area ? NSControlStateValueOn : NSControlStateValueOff;
+  _displayFPSCheck.state = g_config.show_display_fps ? NSControlStateValueOn
+                                                     : NSControlStateValueOff;
   _gpuAreaCheck.enabled = g_config.show_effective != 0;
   _systemColorsCheck.state =
       useSystemColors() ? NSControlStateValueOn : NSControlStateValueOff;
@@ -1074,6 +1111,9 @@ static NSString *settingsHeaderTitle(NSString *key) {
   g_config.show_effective = _effectiveCheck.state == NSControlStateValueOn;
   g_config.show_cpu_cores = _coresCheck.state == NSControlStateValueOn;
   g_config.show_temp_fans = _tempFansCheck.state == NSControlStateValueOn;
+  g_config.show_display_fps =
+      _displayFPSCheck.state == NSControlStateValueOn;
+  syncDisplayFPSCounter(NO);
   g_config.gpu_area = _gpuAreaCheck.state == NSControlStateValueOn;
   _gpuAreaCheck.enabled = g_config.show_effective != 0;
   g_config.system_colors = _systemColorsCheck.state == NSControlStateValueOn;
@@ -2662,7 +2702,8 @@ static void persistConfig(void) {
             g_config.show_cpu, g_config.show_gpu, g_config.show_ane,
             g_config.show_memory, g_config.show_power, g_config.show_percent,
             g_config.show_effective, g_config.show_cpu_cores,
-            g_config.show_temp_fans, g_config.gpu_area,
+            g_config.show_temp_fans, g_config.show_display_fps,
+            g_config.gpu_area,
             g_config.font_size, g_config.power_font_size,
             g_config.history_minutes,
             g_config.item_spacing, g_config.system_colors, g_config.cpu_color,
@@ -2688,6 +2729,271 @@ static NSUInteger panelCpuSparkCount(void) {
 static MactopRow *g_panelHistoryHeader = nil;
 static MactopBrandingView *g_panelBrand = nil;
 static NSTextField *g_panelUptime = nil;
+
+// 0 while the frame counter is off, 1 while it runs, -1 when it was asked for
+// and would not start.
+static int g_displayFPSState = 0;
+
+// Starts or stops the frame counter to match the setting. A counter that
+// failed is tried again only when retry is set, which is when the panel
+// opens: by then the permission may have been granted.
+static void syncDisplayFPSCounter(BOOL retry) {
+  if (!g_config.show_display_fps) {
+    if (g_displayFPSState > 0)
+      stopDisplayFPSCounter();
+    g_displayFPSState = 0;
+    return;
+  }
+  if (g_displayFPSState > 0 || (g_displayFPSState < 0 && !retry))
+    return;
+  g_displayFPSState = startDisplayFPSCounter() == 0 ? 1 : -1;
+}
+
+// ---- Process list ----
+
+// The latest sample is kept so the status item can be redrawn between
+// samples, and for the list to know how busy the GPU is as a whole.
+static menubar_metrics_t g_statusMetrics;
+static BOOL g_haveStatusMetrics = NO;
+
+// The block under the columns shows either the graphs or the process list.
+enum { PanelTabHistory = 0, PanelTabProcesses = 1 };
+static int g_panelTab = PanelTabHistory;
+static MactopRow *g_panelProcessHeader = nil;
+
+#define kProcessRowsMax 64
+static menubar_proc_t g_processRows[kProcessRowsMax];
+static int g_processCount = 0;
+static int g_processOrder = ProcessByCPU;
+static BOOL g_processBusy = NO;
+static NSTimer *g_processTimer = nil;
+// How often the list is read while it is on screen. Each reading asks the
+// kernel about every process, so it is not done faster than the eye needs.
+static const NSTimeInterval kProcessInterval = 2.0;
+static const CGFloat kProcessHeaderH = 20;
+
+static NSString *processMemoryText(unsigned long long bytes) {
+  double mb = (double)bytes / (1024.0 * 1024.0);
+  if (mb >= 1023.95)
+    return [NSString stringWithFormat:@"%.2f GB", mb / 1024.0];
+  return [NSString stringWithFormat:@"%.0f MB", mb];
+}
+
+// The process list: a header whose CPU, GPU and MEM titles choose the order,
+// and as many rows as the block has room for.
+@interface MactopProcessView : NSView
+@end
+static MactopProcessView *g_processView = nil;
+static void refreshProcesses(BOOL show);
+
+typedef struct {
+  CGFloat pidW, userX, userW, cpuX, gpuX, memX, numW, cmdX, cmdW;
+} process_columns_t;
+
+static process_columns_t processColumns(CGFloat width) {
+  process_columns_t c;
+  c.pidW = 56;
+  c.numW = 78;
+  c.userW = 120;
+  c.memX = width - c.numW;
+  c.gpuX = c.memX - c.numW;
+  c.cpuX = c.gpuX - c.numW;
+  c.userX = c.cpuX - c.userW;
+  c.cmdX = c.pidW + 14;
+  c.cmdW = c.userX - 10 - c.cmdX;
+  return c;
+}
+
+static int processRowCapacity(void) {
+  if (!g_processView)
+    return 0;
+  int rows = (int)floor((g_processView.bounds.size.height - kProcessHeaderH) /
+                        kPanelRowH);
+  return MAX(0, MIN(rows, kProcessRowsMax));
+}
+
+@implementation MactopProcessView
+- (BOOL)isFlipped {
+  return YES;
+}
+- (void)drawText:(NSString *)text
+            inRect:(NSRect)rect
+             color:(NSColor *)color
+              font:(NSFont *)font
+         alignment:(NSTextAlignment)alignment {
+  NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+  style.alignment = alignment;
+  style.lineBreakMode = NSLineBreakByTruncatingMiddle;
+  CGFloat lineH = ceil(font.ascender - font.descender);
+  rect.origin.y += floor((rect.size.height - lineH) / 2.0);
+  rect.size.height = lineH;
+  [text drawWithRect:rect
+             options:NSStringDrawingUsesLineFragmentOrigin |
+                     NSStringDrawingTruncatesLastVisibleLine
+          attributes:@{
+            NSFontAttributeName : font,
+            NSForegroundColorAttributeName : color,
+            NSParagraphStyleAttributeName : style
+          }
+             context:nil];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+  process_columns_t c = processColumns(self.bounds.size.width);
+  NSFont *titleFont = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+  NSFont *font = metricFont();
+  NSColor *dim = labelDimColor();
+  NSColor *bright = valueColor();
+
+  NSString * (^sortTitle)(NSString *, int) = ^(NSString *key, int order) {
+    return g_processOrder == order
+               ? [localize(key) stringByAppendingString:@" ▾"]
+               : localize(key);
+  };
+  NSRect line = NSMakeRect(0, 0, 0, kProcessHeaderH);
+  line.origin.x = 0, line.size.width = c.pidW;
+  [self drawText:localize(@"Process_PID") inRect:line color:dim font:titleFont
+       alignment:NSTextAlignmentRight];
+  line.origin.x = c.cmdX, line.size.width = c.cmdW;
+  [self drawText:localize(@"Process_CMD") inRect:line color:dim font:titleFont
+       alignment:NSTextAlignmentLeft];
+  line.origin.x = c.userX, line.size.width = c.userW;
+  [self drawText:localize(@"Process_USER") inRect:line color:dim font:titleFont
+       alignment:NSTextAlignmentLeft];
+  line.origin.x = c.cpuX, line.size.width = c.numW;
+  [self drawText:sortTitle(@"Process_CPU", ProcessByCPU) inRect:line
+           color:g_processOrder == ProcessByCPU ? bright : dim font:titleFont
+       alignment:NSTextAlignmentRight];
+  line.origin.x = c.gpuX;
+  [self drawText:sortTitle(@"Process_GPU", ProcessByGPU) inRect:line
+           color:g_processOrder == ProcessByGPU ? bright : dim font:titleFont
+       alignment:NSTextAlignmentRight];
+  line.origin.x = c.memX;
+  [self drawText:sortTitle(@"Process_MEM", ProcessByMemory) inRect:line
+           color:g_processOrder == ProcessByMemory ? bright : dim font:titleFont
+       alignment:NSTextAlignmentRight];
+
+  int rows = MIN(g_processCount, processRowCapacity());
+  for (int i = 0; i < rows; i++) {
+    const menubar_proc_t *p = &g_processRows[i];
+    line = NSMakeRect(0, kProcessHeaderH + i * kPanelRowH, 0, kPanelRowH);
+    line.origin.x = 0, line.size.width = c.pidW;
+    [self drawText:[NSString stringWithFormat:@"%d", p->pid] inRect:line
+             color:dim font:font alignment:NSTextAlignmentRight];
+    line.origin.x = c.cmdX, line.size.width = c.cmdW;
+    [self drawText:[NSString stringWithUTF8String:p->name] ?: @"" inRect:line
+             color:bright font:font alignment:NSTextAlignmentLeft];
+    line.origin.x = c.userX, line.size.width = c.userW;
+    [self drawText:[NSString stringWithUTF8String:p->user] ?: @"" inRect:line
+             color:dim font:font alignment:NSTextAlignmentLeft];
+    line.origin.x = c.cpuX, line.size.width = c.numW;
+    [self drawText:[NSString stringWithFormat:@"%.1f%%", p->cpu_percent]
+            inRect:line color:bright font:font alignment:NSTextAlignmentRight];
+    line.origin.x = c.gpuX;
+    // Most processes never touch the GPU; a column of zeros would hide the
+    // few that do.
+    [self drawText:p->gpu_percent >= 0.05
+                       ? [NSString stringWithFormat:@"%.1f%%", p->gpu_percent]
+                       : @"–"
+            inRect:line color:p->gpu_percent >= 0.05 ? bright : dim font:font
+         alignment:NSTextAlignmentRight];
+    line.origin.x = c.memX;
+    [self drawText:processMemoryText(p->rss_bytes) inRect:line color:bright
+              font:font alignment:NSTextAlignmentRight];
+  }
+}
+// A click on the CPU, GPU or MEM title sorts by that column.
+- (void)mouseDown:(NSEvent *)event {
+  NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
+  if (at.y > kProcessHeaderH)
+    return;
+  process_columns_t c = processColumns(self.bounds.size.width);
+  int order = -1;
+  if (at.x >= c.memX)
+    order = ProcessByMemory;
+  else if (at.x >= c.gpuX)
+    order = ProcessByGPU;
+  else if (at.x >= c.cpuX)
+    order = ProcessByCPU;
+  if (order < 0 || order == g_processOrder)
+    return;
+  g_processOrder = order;
+  self.needsDisplay = YES;
+  refreshProcesses(YES);
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+  return YES;
+}
+@end
+
+static BOOL processListOnScreen(void) {
+  return g_panel && g_panel.visible && g_panelTab == PanelTabProcesses;
+}
+
+// Reads the list off the main thread and shows it. With show unset the
+// reading is only taken to start the clock: CPU shares are what a process
+// used between two readings, and after a pause that is not "now".
+static void refreshProcesses(BOOL show) {
+  if (g_processBusy)
+    return;
+  int limit = processRowCapacity();
+  if (limit <= 0)
+    return;
+  g_processBusy = YES;
+  int order = g_processOrder;
+  double gpuPercent = g_haveStatusMetrics ? g_statusMetrics.gpu_percent : 0;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    menubar_proc_t *rows = calloc(kProcessRowsMax, sizeof(menubar_proc_t));
+    int count = rows ? GoMenuBarProcesses(rows, limit, order, gpuPercent) : 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      g_processBusy = NO;
+      // The order may have been changed while this reading was under way.
+      if (show && rows && order == g_processOrder) {
+        g_processCount = MAX(0, MIN(count, kProcessRowsMax));
+        memcpy(g_processRows, rows, sizeof(menubar_proc_t) * g_processCount);
+        g_processView.needsDisplay = YES;
+      }
+      free(rows);
+    });
+  });
+}
+
+// Runs the readings while the list is on screen and at no other time.
+static void syncProcessTimer(void) {
+  BOOL wanted = processListOnScreen();
+  if (!wanted) {
+    [g_processTimer invalidate];
+    g_processTimer = nil;
+    return;
+  }
+  if (g_processTimer)
+    return;
+  refreshProcesses(NO);
+  g_processTimer =
+      [NSTimer timerWithTimeInterval:kProcessInterval
+                             repeats:YES
+                               block:^(NSTimer *timer) {
+                                 refreshProcesses(YES);
+                               }];
+  g_processTimer.tolerance = 0.2;
+  [[NSRunLoop mainRunLoop] addTimer:g_processTimer
+                            forMode:NSRunLoopCommonModes];
+  // The first figures a second after the clock was started, not a whole
+  // interval later.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                 dispatch_get_main_queue(), ^{
+                   if (processListOnScreen())
+                     refreshProcesses(YES);
+                 });
+}
+
+static void layoutPanel(void);
+static void selectPanelTab(int tab) {
+  if (tab == g_panelTab)
+    return;
+  g_panelTab = tab;
+  layoutPanel();
+  syncProcessTimer();
+}
 
 // Time since boot in seconds, sleep included, as the TUI reports it; 0 when
 // unknown.
@@ -2973,10 +3279,26 @@ static void layoutPanel(void) {
   }
 
   y = top - columnsH - kPanelSectionGap - kPanelRowH;
+  // The two titles are the switch between the graphs and the process list:
+  // the one shown is at full strength, the other dimmed.
+  BOOL processTab = g_panelTab == PanelTabProcesses;
   MactopLabelView *history = (MactopLabelView *)g_panelHistoryHeader.view;
-  [history setRowWidth:contentW];
   history.label.stringValue = historyHeaderTitle();
+  CGFloat historyW =
+      ceil([history.label.cell cellSize].width) + 2 + 2 * kPanelRowInset;
+  [history setRowWidth:historyW];
   [history setFrameOrigin:NSMakePoint(kPanelPad, y)];
+  history.alphaValue = processTab ? 0.45 : 1.0;
+  MactopLabelView *processTitle = (MactopLabelView *)g_panelProcessHeader.view;
+  CGFloat processTitleW =
+      ceil([processTitle.label.cell cellSize].width) + 2 + 2 * kPanelRowInset;
+  [processTitle setRowWidth:processTitleW];
+  [processTitle setFrameOrigin:NSMakePoint(kPanelPad + historyW + 6, y)];
+  processTitle.alphaValue = processTab ? 1.0 : 0.45;
+  g_processView.hidden = !processTab;
+  g_processView.frame =
+      NSMakeRect(kPanelPad + kPanelRowInset, y - sparkRows * sparkH,
+                 contentW - 2 * kPanelRowInset, sparkRows * sparkH - 2);
   // Only the last cluster graph has the axis; it is wider by that much, so
   // the plots themselves come out equally wide.
   CGFloat cpuAxisExtra = chartGutterWidth() - kChartBarePadR;
@@ -2987,7 +3309,7 @@ static void layoutPanel(void) {
   NSUInteger cpuIndex = 0;
   for (MactopRow *item in g_panelCpuSparks) {
     MactopChartView *spark = (MactopChartView *)item.view;
-    spark.hidden = item.hidden;
+    spark.hidden = item.hidden || processTab;
     if (item.hidden)
       continue;
     BOOL last = cpuIndex + 1 == cpuSparks;
@@ -2999,6 +3321,7 @@ static void layoutPanel(void) {
   }
   for (NSUInteger i = 0; i < g_panelSparks.count; i++) {
     MactopChartView *spark = (MactopChartView *)g_panelSparks[i].view;
+    spark.hidden = processTab;
     [spark setCellWidth:sparkW];
     [spark setFrameOrigin:NSMakePoint(kPanelPad + kPanelRowInset +
                                           (i % 2) * (sparkW + kPanelColGap),
@@ -3054,6 +3377,7 @@ static void closePanel(void) {
   [g_panel orderOut:nil];
   [g_panelFrameTimer invalidate];
   g_panelFrameTimer = nil;
+  syncProcessTimer();
   if (g_panelClickMonitor) {
     [NSEvent removeMonitor:g_panelClickMonitor];
     g_panelClickMonitor = nil;
@@ -3069,6 +3393,8 @@ static void showPanel(void) {
   positionPanel();
   [g_panel makeKeyAndOrderFront:nil];
   [g_delegate.statusItem.button highlight:YES];
+  syncDisplayFPSCounter(YES);
+  syncProcessTimer();
   if (!g_panelFrameTimer) {
     g_panelFrameTimer =
         [NSTimer timerWithTimeInterval:kPanelFrameInterval
@@ -3111,6 +3437,7 @@ void setMenuBarConfig(menubar_config_t *cfg) {
   if (cfg) {
     g_config = *cfg;
     dispatch_async(dispatch_get_main_queue(), ^{
+      syncDisplayFPSCounter(NO);
       refreshAllMenuColors();
       if (g_settingsWindow) {
         [g_settingsWindow syncUI];
@@ -3177,6 +3504,8 @@ static void buildMenu(void) {
     g_delegate.gpuEffectiveItem =
         makeMetricItem(localize(@"Menu_Effective"), dash);
     g_delegate.gpuTflopsItem = makeMetricItem(localize(@"Menu_TFLOPs"), dash);
+    g_delegate.displayFPSItem = makeMetricItem(withColon(@"Overlay_FPS"), dash);
+    g_delegate.displayFPSItem.hidden = YES;
 
     MactopRow *memHeader = makeHeaderItem(localize(@"Menu_MEMORY"));
     g_delegate.memUsageItem = makeMetricItem(localize(@"Menu_RAM"), dash);
@@ -3224,6 +3553,17 @@ static void buildMenu(void) {
     g_delegate.fanSepItem = [[MactopRow alloc] init];
 
     g_panelHistoryHeader = makeHeaderItem(localize(@"Menu_HISTORY"));
+    g_panelProcessHeader = makeHeaderItem(localize(@"Menu_PROCESSES"));
+    [g_panelHistoryHeader.view
+        addGestureRecognizer:[[NSClickGestureRecognizer alloc]
+                                 initWithTarget:g_delegate
+                                         action:@selector(showHistoryTab:)]];
+    [g_panelProcessHeader.view
+        addGestureRecognizer:[[NSClickGestureRecognizer alloc]
+                                 initWithTarget:g_delegate
+                                         action:@selector(showProcessTab:)]];
+    g_processView = [[MactopProcessView alloc] initWithFrame:NSZeroRect];
+    g_processView.hidden = YES;
     g_delegate.cpuESparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
           drawClusterHistory(view, size, 0, @"Menu_ECluster");
@@ -3334,7 +3674,7 @@ static void buildMenu(void) {
       @[
         @[
           gpuHeader, g_delegate.gpuUsageItem, g_delegate.gpuEffectiveItem,
-          g_delegate.gpuTflopsItem
+          g_delegate.gpuTflopsItem, g_delegate.displayFPSItem
         ],
         @[
           memHeader, g_delegate.memUsageItem, g_delegate.memSwapItem,
@@ -3413,6 +3753,8 @@ static void buildMenu(void) {
       }
     }
     [background addSubview:g_panelHistoryHeader.view];
+    [background addSubview:g_panelProcessHeader.view];
+    [background addSubview:g_processView];
     for (MactopRow *item in g_panelCpuSparks) {
       [background addSubview:item.view];
     }
@@ -3515,11 +3857,6 @@ void cleanupMenuBar(void) {
 }
 
 // ---- Status item rendering ----
-// The latest sample is kept so the status item can be redrawn between
-// samples: the fan symbol turns several times a second, the numbers change
-// once.
-static menubar_metrics_t g_statusMetrics;
-static BOOL g_haveStatusMetrics = NO;
 
 // Whether the engine is working. Its power says so directly. The other
 // signal there is, a raised performance floor on its link, is held for
@@ -3752,6 +4089,12 @@ static void updateFanOverlay(void) {
   [[NSWorkspace sharedWorkspace]
       openURL:[NSURL URLWithString:@"https://github.com/metaspartan/mactop"]];
 }
+- (void)showHistoryTab:(id)sender {
+  selectPanelTab(PanelTabHistory);
+}
+- (void)showProcessTab:(id)sender {
+  selectPanelTab(PanelTabProcesses);
+}
 - (void)openSettings:(id)sender {
   if (g_settingsWindow == nil) {
     g_settingsWindow = [[SettingsWindowController alloc] init];
@@ -3968,6 +4311,18 @@ static void updateFanOverlay(void) {
     // report 30% busy at an idle clock the same as 30% busy at full clock.
     double activeTF =
         (metrics.gpu_effective_percent / 100.0) * metrics.tflops_fp32;
+    // Frames the display was given in the last second: few on a still
+    // screen, the refresh rate when something moves. A dash when the counter
+    // could not start, which is what a missing Screen Recording permission
+    // looks like.
+    self.displayFPSItem.hidden = !g_config.show_display_fps;
+    if (g_config.show_display_fps) {
+      v = (MactopMetricView *)self.displayFPSItem.view;
+      [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Overlay_FPS")]
+                   value:g_displayFPSState > 0
+                             ? [NSString stringWithFormat:@"%u", getDisplayFPS()]
+                             : @"\u2014"];
+    }
     v = (MactopMetricView *)self.gpuTflopsItem.view;
     [v setTwoToneLabel:localize(@"Menu_TFLOPs")
                  value:[NSString stringWithFormat:@"%.2f / %.2f FP32", activeTF,

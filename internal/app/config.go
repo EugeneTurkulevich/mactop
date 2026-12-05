@@ -54,6 +54,7 @@ type MenuBarConfig struct {
 	ShowPercent     *bool  `json:"show_percent,omitempty"`     // Show percentage text next to bars (default: false)
 	ShowCPUCores    *bool  `json:"show_cpu_cores,omitempty"`   // Split the CPU bar into one bottom-up column per core, about twice as wide (default: false)
 	ShowTempFans    *bool  `json:"show_temp_fans,omitempty"`   // Show CPU temperature as a large number, a fan symbol that turns while a fan runs, and the first two fan speeds stacked next to it (default: false)
+	ShowDisplayFPS  *bool  `json:"show_display_fps,omitempty"` // Show the display's frame rate in the panel. The counter watches the screen through a capture stream, so it needs the Screen Recording permission (default: false)
 	GPUArea         *bool  `json:"gpu_area,omitempty"`         // With show_effective: draw the GPU bar as one area, width = usage and height = current/top frequency, instead of two fills (default: false)
 	ShowEffective   *bool  `json:"show_effective,omitempty"`   // CPU and GPU bars, percentages and history show frequency-adjusted (effective) usage instead of plain usage (default: false)
 	FontSize        int    `json:"font_size,omitempty"`        // Font size for status bars (px, default: 10)
@@ -161,6 +162,9 @@ func loadMenuBarConfig() MenuBarConfig {
 	}
 	if m.GPUArea != nil {
 		cfg.GPUArea = m.GPUArea
+	}
+	if m.ShowDisplayFPS != nil {
+		cfg.ShowDisplayFPS = m.ShowDisplayFPS
 	}
 	if m.CPUColor != "" {
 		cfg.CPUColor = m.CPUColor

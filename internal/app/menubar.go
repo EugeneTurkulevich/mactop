@@ -83,6 +83,7 @@ typedef struct {
     int show_effective;
     int show_cpu_cores;
     int show_temp_fans;
+    int show_display_fps;
     int gpu_area;
     int font_size;
     int power_font_size;
@@ -95,6 +96,16 @@ typedef struct {
     char mem_color[8];
     char label_color[8];
 } menubar_config_t;
+
+// One row of the panel's process list.
+typedef struct {
+    int pid;
+    double cpu_percent;
+    double gpu_percent;
+    unsigned long long rss_bytes;
+    char name[64];
+    char user[24];
+} menubar_proc_t;
 
 int initMenuBar(void);
 void setMenuBarConfig(menubar_config_t *cfg);
@@ -111,8 +122,10 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/metaspartan/mactop/v2/internal/i18n"
@@ -212,6 +225,11 @@ func copyToCChars(dst []C.char, s string) {
 	b := []byte(s)
 	if len(b) > len(dst)-1 {
 		b = b[:len(dst)-1]
+		// Not through the middle of a character: the reader would reject
+		// the whole string.
+		for len(b) > 0 && !utf8.Valid(b) {
+			b = b[:len(b)-1]
+		}
 	}
 	for i, c := range b {
 		dst[i] = C.char(c)
@@ -369,6 +387,7 @@ func applyMenuBarConfig() {
 	ccfg.show_effective = boolToInt(mbCfg.ShowEffective, 0)
 	ccfg.show_cpu_cores = boolToInt(mbCfg.ShowCPUCores, 0)
 	ccfg.show_temp_fans = boolToInt(mbCfg.ShowTempFans, 0)
+	ccfg.show_display_fps = boolToInt(mbCfg.ShowDisplayFPS, 0)
 	ccfg.gpu_area = boolToInt(mbCfg.GPUArea, 0)
 	ccfg.font_size = C.int(mbCfg.FontSize)
 	ccfg.power_font_size = C.int(mbCfg.PowerFontSize)
@@ -395,7 +414,7 @@ func cBoolToPtr(v C.int) *bool {
 // GoSaveMenuBarConfig is called from ObjC when settings change
 //
 //export GoSaveMenuBarConfig
-func GoSaveMenuBarConfig(sparklineWidth, sparklineHeight, showCPU, showGPU, showANE, showMem, showPower, showPercent, showEffective, showCPUCores, showTempFans, gpuArea,
+func GoSaveMenuBarConfig(sparklineWidth, sparklineHeight, showCPU, showGPU, showANE, showMem, showPower, showPercent, showEffective, showCPUCores, showTempFans, showDisplayFPS, gpuArea,
 	fontSize, powerFontSize, historyMinutes, itemSpacing, systemColors C.int,
 	cpuHex, gpuHex, aneHex, memHex, labelHex *C.char) {
 	if currentConfig.MenuBar == nil {
@@ -418,6 +437,7 @@ func GoSaveMenuBarConfig(sparklineWidth, sparklineHeight, showCPU, showGPU, show
 	m.ShowEffective = cBoolToPtr(showEffective)
 	m.ShowCPUCores = cBoolToPtr(showCPUCores)
 	m.ShowTempFans = cBoolToPtr(showTempFans)
+	m.ShowDisplayFPS = cBoolToPtr(showDisplayFPS)
 	m.GPUArea = cBoolToPtr(gpuArea)
 	m.SystemColors = cBoolToPtr(systemColors)
 	if itemSpacing >= 0 {
@@ -452,6 +472,69 @@ func GoSaveMenuBarConfig(sparklineWidth, sparklineHeight, showCPU, showGPU, show
 	}
 
 	saveConfig()
+}
+
+// menubarProcessOrder is how the panel's process list is sorted.
+const (
+	menubarProcessByCPU = iota
+	menubarProcessByMemory
+	menubarProcessByGPU
+)
+
+// menubarTopProcesses returns the first limit processes in the given order.
+// Ties go to the lower PID, so rows of idle processes do not trade places
+// from one reading to the next.
+func menubarTopProcesses(processes []ProcessMetrics, order, limit int) []ProcessMetrics {
+	key := func(p *ProcessMetrics) float64 {
+		switch order {
+		case menubarProcessByMemory:
+			return float64(p.RSS)
+		case menubarProcessByGPU:
+			return p.GPU
+		}
+		return p.CPU
+	}
+	sorted := append([]ProcessMetrics(nil), processes...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, b := key(&sorted[i]), key(&sorted[j])
+		if a != b {
+			return a > b
+		}
+		return sorted[i].PID < sorted[j].PID
+	})
+	if limit >= 0 && len(sorted) > limit {
+		sorted = sorted[:limit]
+	}
+	return sorted
+}
+
+// GoMenuBarProcesses fills out with the top processes for the panel's list
+// and returns how many it wrote. The worker calls it only while the list is
+// on screen: CPU shares are measured between two calls, so the first one
+// after a pause reports none.
+//
+//export GoMenuBarProcesses
+func GoMenuBarProcesses(out *C.menubar_proc_t, limit, order C.int, systemGPUPercent C.double) C.int {
+	if out == nil || limit <= 0 {
+		return 0
+	}
+	all, err := getAllProcesses(float64(systemGPUPercent))
+	if err != nil {
+		return 0
+	}
+	top := menubarTopProcesses(all, int(order), int(limit))
+	rows := unsafe.Slice(out, int(limit))
+	for i := range top {
+		p := &top[i]
+		row := &rows[i]
+		row.pid = C.int(p.PID)
+		row.cpu_percent = C.double(p.CPU)
+		row.gpu_percent = C.double(p.GPU / 10.0)
+		row.rss_bytes = C.ulonglong(p.RSS * 1024)
+		copyToCChars(row.name[:], p.Command)
+		copyToCChars(row.user[:], p.User)
+	}
+	return C.int(len(top))
 }
 
 // GoI18nT provides direct translation lookup to Objective-C
