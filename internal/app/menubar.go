@@ -360,7 +360,10 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	cm.gpu_watts = C.double(p.GPUMetrics.Power)
 	cm.ane_watts = C.double(p.CPUMetrics.ANEW)
 	cm.dram_watts = C.double(p.CPUMetrics.DRAMW)
-	cm.package_watts = C.double(p.TotalPower)
+	// The "System" row: what the machine draws beyond the parts listed with
+	// it (CPU, GPU, ANE, memory). TotalPower is the same number as PackageW
+	// below, so passing it here made the row repeat "Total".
+	cm.package_watts = C.double(p.CPUMetrics.SystemW)
 	cm.total_watts = C.double(p.CPUMetrics.PackageW)
 
 	cm.gpu_freq_mhz = C.int(p.GPUMetrics.FreqMHz)
