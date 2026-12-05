@@ -3450,6 +3450,15 @@ static BOOL aneIsOn(const menubar_metrics_t *m) {
   return !g_aneWattsSeen && m->ane_percent > 0;
 }
 
+// A cluster's row: its clock, then usage and effective usage in the order
+// of the two rows above it. Those two are the averages over all cores, so
+// the first figures of the cluster rows add up to "Usage" and the second to
+// "Effective", each weighted by the cluster's number of cores.
+static NSString *clusterRowValue(int freqMHz, double usage, double effective) {
+  return [NSString stringWithFormat:@"%d MHz \u00B7 %.1f/%.1f%%", freqMHz,
+                                    usage, effective];
+}
+
 // Power for a row of the panel. Below a watt it is given in milliwatts:
 // the Neural Engine and an idle GPU spend most of their time there, and
 // "0.02 W" for a second is easy to take for nothing.
@@ -3705,8 +3714,9 @@ static void updateFanOverlay(void) {
       if (clusterFreq[c] > 0 && clusterMax[c] > 0)
         ratio = MIN(1.0, (double)clusterFreq[c] / clusterMax[c]);
       sample[SeriesClusterPlain + c] = clusterActive[c];
-      sample[SeriesClusterEffective + c] =
-          perCore ? clusterEffective[c] : clusterActive[c] * ratio;
+      if (!perCore)
+        clusterEffective[c] = clusterActive[c] * ratio;
+      sample[SeriesClusterEffective + c] = clusterEffective[c];
       sample[SeriesClusterFreq + c] = clusterFreq[c];
       g_clusterMaxMHz[c] = clusterMax[c];
     }
@@ -3774,26 +3784,26 @@ static void updateFanOverlay(void) {
       self.cpuEClusterItem.hidden = NO;
       v = (MactopMetricView *)self.cpuEClusterItem.view;
       [v setTwoToneLabel:localize(@"Menu_ECluster")
-                   value:[NSString stringWithFormat:@"%d MHz (%.1f%%)",
-                                                    metrics.ecluster_freq_mhz,
-                                                    clusterActive[0]]];
+                   value:clusterRowValue(metrics.ecluster_freq_mhz,
+                                         clusterActive[0],
+                                         clusterEffective[0])];
     } else {
       self.cpuEClusterItem.hidden = YES;
     }
     v = (MactopMetricView *)self.cpuPClusterItem.view;
     [v setTwoToneLabel:localize(@"Menu_PCluster")
-                 value:[NSString stringWithFormat:@"%d MHz (%.1f%%)",
-                                                  metrics.pcluster_freq_mhz,
-                                                  clusterActive[1]]];
+                 value:clusterRowValue(metrics.pcluster_freq_mhz,
+                                       clusterActive[1],
+                                       clusterEffective[1])];
 
     // S-Cluster: only show when data is present (M5+)
     if (metrics.scluster_freq_mhz > 0 || metrics.scluster_active > 0) {
       self.cpuSClusterItem.hidden = NO;
       v = (MactopMetricView *)self.cpuSClusterItem.view;
       [v setTwoToneLabel:localize(@"Menu_SCluster")
-                   value:[NSString stringWithFormat:@"%d MHz (%.1f%%)",
-                                                    metrics.scluster_freq_mhz,
-                                                    clusterActive[2]]];
+                   value:clusterRowValue(metrics.scluster_freq_mhz,
+                                         clusterActive[2],
+                                         clusterEffective[2])];
     }
     v = (MactopMetricView *)self.cpuWattsItem.view;
     [v setTwoToneLabel:localize(@"Menu_Power")
