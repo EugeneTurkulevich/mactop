@@ -704,7 +704,9 @@ func collectMetrics(done chan struct{}, cpumetricsChan chan CPUMetrics, gpumetri
 
 		sampleDuration := max(updateInterval, 100)
 
-		setFullTempList(wantAllTemps())
+		// Integration only: the panel's temperature rows (feat/menubar-icons-history)
+		// need the full list for one sample in five.
+		setFullTempList(wantAllTemps() || menubarTempsDue())
 		m := normalizeSocMetricsPower(sampleSocMetrics(sampleDuration / 2))
 
 		thermalLevel := getThermalStateLevel()
