@@ -3650,13 +3650,40 @@ static void updateFanOverlay(void) {
     int clusterMax[ClusterCount] = {metrics.ecluster_max_mhz,
                                     metrics.pcluster_max_mhz,
                                     metrics.scluster_max_mhz};
+    // What the chip reports per cluster is the share of time the cluster was
+    // awake, which is the share of time any one of its cores was: a single
+    // thread wandering over twelve cores reads 80% while the cores average
+    // 8%. Next to overall usage, which is the average over all cores, that
+    // looked like a contradiction. A cluster's usage is therefore the average
+    // of its own cores, so the clusters add up to the overall figure. Cores
+    // are listed efficiency, performance, super; without a core count that
+    // matches, the reported figure is kept.
+    int clusterCores[ClusterCount] = {metrics.e_core_count,
+                                      metrics.p_core_count,
+                                      metrics.s_core_count};
+    double clusterEffective[ClusterCount] = {0, 0, 0};
+    BOOL perCore = metrics.core_count > 0 && metrics.core_count <= 64 &&
+                   clusterCores[0] + clusterCores[1] + clusterCores[2] ==
+                       metrics.core_count;
+    for (int c = 0, first = 0; perCore && c < ClusterCount;
+         first += clusterCores[c], c++) {
+      double plain = 0, effective = 0;
+      for (int i = first; i < first + clusterCores[c]; i++) {
+        plain += metrics.core_percent[i];
+        effective += metrics.core_effective_percent[i];
+      }
+      clusterActive[c] = clusterCores[c] > 0 ? plain / clusterCores[c] : 0;
+      clusterEffective[c] =
+          clusterCores[c] > 0 ? effective / clusterCores[c] : 0;
+    }
     for (int c = 0; c < ClusterCount; c++) {
       // An unknown clock leaves usage as it is, as it does for the totals.
       double ratio = 1;
       if (clusterFreq[c] > 0 && clusterMax[c] > 0)
         ratio = MIN(1.0, (double)clusterFreq[c] / clusterMax[c]);
       sample[SeriesClusterPlain + c] = clusterActive[c];
-      sample[SeriesClusterEffective + c] = clusterActive[c] * ratio;
+      sample[SeriesClusterEffective + c] =
+          perCore ? clusterEffective[c] : clusterActive[c] * ratio;
       sample[SeriesClusterFreq + c] = clusterFreq[c];
       g_clusterMaxMHz[c] = clusterMax[c];
     }
@@ -3726,7 +3753,7 @@ static void updateFanOverlay(void) {
       [v setTwoToneLabel:localize(@"Menu_ECluster")
                    value:[NSString stringWithFormat:@"%d MHz (%.1f%%)",
                                                     metrics.ecluster_freq_mhz,
-                                                    metrics.ecluster_active]];
+                                                    clusterActive[0]]];
     } else {
       self.cpuEClusterItem.hidden = YES;
     }
@@ -3734,7 +3761,7 @@ static void updateFanOverlay(void) {
     [v setTwoToneLabel:localize(@"Menu_PCluster")
                  value:[NSString stringWithFormat:@"%d MHz (%.1f%%)",
                                                   metrics.pcluster_freq_mhz,
-                                                  metrics.pcluster_active]];
+                                                  clusterActive[1]]];
 
     // S-Cluster: only show when data is present (M5+)
     if (metrics.scluster_freq_mhz > 0 || metrics.scluster_active > 0) {
@@ -3743,7 +3770,7 @@ static void updateFanOverlay(void) {
       [v setTwoToneLabel:localize(@"Menu_SCluster")
                    value:[NSString stringWithFormat:@"%d MHz (%.1f%%)",
                                                     metrics.scluster_freq_mhz,
-                                                    metrics.scluster_active]];
+                                                    clusterActive[2]]];
     }
     v = (MactopMetricView *)self.cpuWattsItem.view;
     [v setTwoToneLabel:localize(@"Menu_Power")
