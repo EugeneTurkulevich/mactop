@@ -2424,7 +2424,9 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
   NSDictionary *axisAttrs = @{
     NSFontAttributeName :
         [NSFont monospacedDigitSystemFontOfSize:9 weight:NSFontWeightRegular],
-    NSForegroundColorAttributeName : labelDimColor()
+    // At full strength, like the legend: dimmed figures this small were
+    // lost over the panel's translucent background.
+    NSForegroundColorAttributeName : menuBarLabelColor()
   };
   CGFloat axisGap = kChartAxisGap;
   CGFloat padL = 4, padR = scale.bare ? kChartBarePadR : chartGutterWidth();
