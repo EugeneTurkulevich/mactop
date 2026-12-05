@@ -10,8 +10,16 @@ import "C"
 
 import "unsafe"
 
-func clpcCPUEnergyReportID(bundle string, osMajor int) uint64 {
+func clpcReportID(bundle string, osMajor int, counter C.ClpcCounter) uint64 {
 	cb := C.CString(bundle)
 	defer C.free(unsafe.Pointer(cb))
-	return uint64(C.clpcCpuEnergyReportID(cb, C.int(osMajor)))
+	return uint64(C.clpcEnergyReportID(cb, C.int(osMajor), counter))
+}
+
+func clpcCPUEnergyReportID(bundle string, osMajor int) uint64 {
+	return clpcReportID(bundle, osMajor, C.CLPC_COUNTER_CPU)
+}
+
+func clpcANEEnergyReportID(bundle string, osMajor int) uint64 {
+	return clpcReportID(bundle, osMajor, C.CLPC_COUNTER_ANE)
 }
