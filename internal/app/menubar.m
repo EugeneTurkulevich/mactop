@@ -94,7 +94,6 @@ typedef struct {
   int show_effective;
   int show_cpu_cores;
   int show_temp_fans;
-  int show_display_fps;
   int gpu_area;
   int font_size;
   int power_font_size;
@@ -114,8 +113,7 @@ extern void GoSaveMenuBarConfig(
                                 int showCPU, int showGPU, int showANE,
                                 int showMem, int showPower, int showPercent,
                                 int showEffective, int showCPUCores,
-                                int showTempFans, int showDisplayFPS,
-                                int gpuArea,
+                                int showTempFans, int gpuArea,
                                 int fontSize, int powerFontSize,
                                 int historyMinutes,
                                 int itemSpacing, int systemColors,
@@ -138,11 +136,6 @@ enum { ProcessByCPU = 0, ProcessByMemory = 1, ProcessByGPU = 2 };
 extern int GoMenuBarProcesses(menubar_proc_t *out, int limit, int order,
                               double systemGPUPercent);
 
-// The display frame counter of displayfps.m.
-int startDisplayFPSCounter(void);
-void stopDisplayFPSCounter(void);
-unsigned int getDisplayFPS(void);
-
 // Global state
 static menubar_config_t g_config = {
     .sparkline_width = 420,
@@ -156,7 +149,6 @@ static menubar_config_t g_config = {
     .show_effective = 0,
     .show_cpu_cores = 0,
     .show_temp_fans = 0,
-    .show_display_fps = 0,
     .gpu_area = 0,
     .font_size = 10,
     .power_font_size = 11,
@@ -251,7 +243,6 @@ static void refreshAllMenuColors(void);
 static void layoutPanel(void);
 static void closePanel(void);
 static NSString *historyHeaderTitle(void);
-static void syncDisplayFPSCounter(BOOL retry);
 
 // ---- Status item geometry ----
 // Bars have one fixed width. The per-core CPU bar is the exception: it gets a
@@ -648,7 +639,6 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *gpuUsageItem;
 @property(strong, nonatomic) MactopRow *gpuEffectiveItem;
 @property(strong, nonatomic) MactopRow *gpuTflopsItem;
-@property(strong, nonatomic) MactopRow *displayFPSItem;
 @property(strong, nonatomic) MactopRow *memUsageItem;
 @property(strong, nonatomic) MactopRow *memSwapItem;
 @property(strong, nonatomic) MactopRow *memPressureItem;
@@ -711,7 +701,6 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong) NSButton *gpuAreaCheck;
 @property(strong) NSButton *coresCheck;
 @property(strong) NSButton *tempFansCheck;
-@property(strong) NSButton *displayFPSCheck;
 @property(strong) NSButton *systemColorsCheck;
 @property(strong) NSSlider *spacingSlider;
 @property(strong) NSTextField *spacingLabel;
@@ -940,13 +929,6 @@ static NSString *settingsHeaderTitle(NSString *key) {
                               width:leftW - indent];
   _gpuAreaCheck.toolTip = localize(@"Menu_GPUAreaHint");
   y += rowStep;
-  _displayFPSCheck = [self addCheckbox:@"Menu_ShowDisplayFPS"
-                                    to:view
-                                   atX:leftX
-                                     y:y
-                                 width:leftW];
-  _displayFPSCheck.toolTip = localize(@"Menu_DisplayFPSHint");
-  y += rowStep;
   CGFloat leftBottom = y;
 
   // --- Right column: size and spacing ---
@@ -1055,8 +1037,6 @@ static NSString *settingsHeaderTitle(NSString *key) {
       g_config.show_temp_fans ? NSControlStateValueOn : NSControlStateValueOff;
   _gpuAreaCheck.state =
       g_config.gpu_area ? NSControlStateValueOn : NSControlStateValueOff;
-  _displayFPSCheck.state = g_config.show_display_fps ? NSControlStateValueOn
-                                                     : NSControlStateValueOff;
   _gpuAreaCheck.enabled = g_config.show_effective != 0;
   _systemColorsCheck.state =
       useSystemColors() ? NSControlStateValueOn : NSControlStateValueOff;
@@ -1115,9 +1095,6 @@ static NSString *settingsHeaderTitle(NSString *key) {
   g_config.show_effective = _effectiveCheck.state == NSControlStateValueOn;
   g_config.show_cpu_cores = _coresCheck.state == NSControlStateValueOn;
   g_config.show_temp_fans = _tempFansCheck.state == NSControlStateValueOn;
-  g_config.show_display_fps =
-      _displayFPSCheck.state == NSControlStateValueOn;
-  syncDisplayFPSCounter(NO);
   g_config.gpu_area = _gpuAreaCheck.state == NSControlStateValueOn;
   _gpuAreaCheck.enabled = g_config.show_effective != 0;
   g_config.system_colors = _systemColorsCheck.state == NSControlStateValueOn;
@@ -2719,8 +2696,7 @@ static void persistConfig(void) {
             g_config.show_cpu, g_config.show_gpu, g_config.show_ane,
             g_config.show_memory, g_config.show_power, g_config.show_percent,
             g_config.show_effective, g_config.show_cpu_cores,
-            g_config.show_temp_fans, g_config.show_display_fps,
-            g_config.gpu_area,
+            g_config.show_temp_fans, g_config.gpu_area,
             g_config.font_size, g_config.power_font_size,
             g_config.history_minutes,
             g_config.item_spacing, g_config.system_colors, g_config.cpu_color,
@@ -2746,34 +2722,6 @@ static NSUInteger panelCpuSparkCount(void) {
 static MactopRow *g_panelHistoryHeader = nil;
 static MactopBrandingView *g_panelBrand = nil;
 static NSTextField *g_panelUptime = nil;
-
-// 0 while the frame counter is off, 1 while it runs, -1 when it was asked for
-// and would not start.
-static int g_displayFPSState = 0;
-
-// Starts or stops the frame counter to match the setting. A counter that
-// failed is tried again only when retry is set, which is when the panel
-// opens: by then the permission may have been granted.
-static void syncDisplayFPSCounter(BOOL retry) {
-  if (!g_config.show_display_fps) {
-    if (g_displayFPSState > 0)
-      stopDisplayFPSCounter();
-    g_displayFPSState = 0;
-    return;
-  }
-  if (g_displayFPSState > 0 || (g_displayFPSState < 0 && !retry))
-    return;
-  g_displayFPSState = startDisplayFPSCounter() == 0 ? 1 : -1;
-  // The stream is refused without a word when the permission is missing,
-  // and the process is not even listed in System Settings until it has
-  // asked. Ask once: the system shows its dialog the first time and does
-  // nothing after that.
-  static BOOL asked = NO;
-  if (g_displayFPSState < 0 && !asked && !CGPreflightScreenCaptureAccess()) {
-    asked = YES;
-    CGRequestScreenCaptureAccess();
-  }
-}
 
 // ---- Process list ----
 
@@ -3419,7 +3367,6 @@ static void showPanel(void) {
   positionPanel();
   [g_panel makeKeyAndOrderFront:nil];
   [g_delegate.statusItem.button highlight:YES];
-  syncDisplayFPSCounter(YES);
   syncProcessTimer();
   if (!g_panelFrameTimer) {
     g_panelFrameTimer =
@@ -3463,7 +3410,6 @@ void setMenuBarConfig(menubar_config_t *cfg) {
   if (cfg) {
     g_config = *cfg;
     dispatch_async(dispatch_get_main_queue(), ^{
-      syncDisplayFPSCounter(NO);
       refreshAllMenuColors();
       if (g_settingsWindow) {
         [g_settingsWindow syncUI];
@@ -3530,8 +3476,6 @@ static void buildMenu(void) {
     g_delegate.gpuEffectiveItem =
         makeMetricItem(localize(@"Menu_Effective"), dash);
     g_delegate.gpuTflopsItem = makeMetricItem(localize(@"Menu_TFLOPs"), dash);
-    g_delegate.displayFPSItem = makeMetricItem(withColon(@"Overlay_FPS"), dash);
-    g_delegate.displayFPSItem.hidden = YES;
 
     MactopRow *memHeader = makeHeaderItem(localize(@"Menu_MEMORY"));
     g_delegate.memUsageItem = makeMetricItem(localize(@"Menu_RAM"), dash);
@@ -3703,7 +3647,7 @@ static void buildMenu(void) {
       @[
         @[
           gpuHeader, g_delegate.gpuUsageItem, g_delegate.gpuEffectiveItem,
-          g_delegate.gpuTflopsItem, g_delegate.displayFPSItem
+          g_delegate.gpuTflopsItem
         ],
         @[
           memHeader, g_delegate.memUsageItem, g_delegate.memSwapItem,
@@ -4340,18 +4284,6 @@ static void updateFanOverlay(void) {
     // report 30% busy at an idle clock the same as 30% busy at full clock.
     double activeTF =
         (metrics.gpu_effective_percent / 100.0) * metrics.tflops_fp32;
-    // Frames the display was given in the last second: few on a still
-    // screen, the refresh rate when something moves. A dash when the counter
-    // could not start, which is what a missing Screen Recording permission
-    // looks like.
-    self.displayFPSItem.hidden = !g_config.show_display_fps;
-    if (g_config.show_display_fps) {
-      v = (MactopMetricView *)self.displayFPSItem.view;
-      [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Overlay_FPS")]
-                   value:g_displayFPSState > 0
-                             ? [NSString stringWithFormat:@"%u", getDisplayFPS()]
-                             : @"\u2014"];
-    }
     v = (MactopMetricView *)self.gpuTflopsItem.view;
     [v setTwoToneLabel:localize(@"Menu_TFLOPs")
                  value:[NSString stringWithFormat:@"%.2f / %.2f FP32", activeTF,
