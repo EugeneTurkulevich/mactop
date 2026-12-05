@@ -1,0 +1,17 @@
+// Copyright (c) 2024-2026 Carsen Klock under MIT License
+// clpc_keys.go - Go access to the pure CLPC helpers in clpc_keys.h, for tests
+package app
+
+/*
+#include <stdlib.h>
+#include "clpc_keys.h"
+*/
+import "C"
+
+import "unsafe"
+
+func clpcCPUEnergyReportID(bundle string, osMajor int) uint64 {
+	cb := C.CString(bundle)
+	defer C.free(unsafe.Pointer(cb))
+	return uint64(C.clpcCpuEnergyReportID(cb, C.int(osMajor)))
+}
