@@ -535,12 +535,13 @@ func sensorGroupName(key string) string {
 			return group
 		}
 	}
-	if group := superCoreSensorGroup(key, cachedSystemInfo); group != "" {
+	sysInfo := sensorSystemInfo()
+	if group := superCoreSensorGroup(key, sysInfo); group != "" {
 		return group
 	}
 	// Conditional: 's' = CPU S-Core on M5+ (has S-cores), SSD on M1-M4
 	if key[1] == 's' {
-		if cachedSystemInfo.SCoreCount > 0 {
+		if sysInfo.SCoreCount > 0 {
 			return "CPU S-Core"
 		}
 		return "SSD"
@@ -549,6 +550,16 @@ func sensorGroupName(key string) string {
 		return group
 	}
 	return "Other"
+}
+
+// sensorSystemInfo is the core layout the sensor groups depend on. The TUI
+// caches it at start; headless mode and the Prometheus exporter do not, and
+// used to group as if the chip had no super cores.
+func sensorSystemInfo() SystemInfo {
+	if cachedSystemInfo.CoreCount > 0 {
+		return cachedSystemInfo
+	}
+	return getSOCInfo()
 }
 
 // superCoreSensorGroup groups the keys whose second letter means something
