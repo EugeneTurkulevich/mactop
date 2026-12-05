@@ -1239,12 +1239,18 @@ static NSImage *barIcon(NSString *label, CGFloat pointSize) {
 // is plain usage and its height the clock ratio (effective / plain), so its
 // area is effective usage. Wide and low is busy at a low clock, narrow and
 // tall is short bursts at full clock.
+//
+// With upward set the bar fills from the bottom instead of from the left.
+// That is for a level rather than a rate: memory in use is how full
+// something is, and a bar growing sideways next to the CPU and GPU bars read
+// as one more load.
 typedef struct {
   double pct;
   const double *cores;
   BOOL area;
+  BOOL upward;
 } bar_base_t;
-static const bar_base_t kNoBarBase = {-1, NULL, NO};
+static const bar_base_t kNoBarBase = {-1, NULL, NO, NO};
 
 static CGFloat barFillLength(double pct, CGFloat full) {
   if (pct <= 0)
@@ -1363,6 +1369,19 @@ static void drawHBar(NSString *label, double pct, NSColor *color, CGFloat x,
       }
       fill = 0;
       base.pct = -1;
+    }
+
+    if (base.upward) {
+      CGFloat fillH = barFillLength(pct, barH);
+      if (fillH > 0) {
+        [NSGraphicsContext saveGraphicsState];
+        [track addClip];
+        [statusBarFillColor(color) set];
+        NSRectFillUsingOperation(NSMakeRect(bx, barY, barW, fillH),
+                                 NSCompositingOperationSourceOver);
+        [NSGraphicsContext restoreGraphicsState];
+      }
+      fill = 0;
     }
 
     CGFloat baseFill = barFillLength(base.pct, barW);
@@ -1613,7 +1632,8 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
   }
   if (g_config.show_memory) {
     drawHBar(@"M", memPct, memColor(), x, barY, barW, barH,
-             g_config.show_percent, NULL, 0, kNoBarBase);
+             g_config.show_percent, NULL, 0,
+             (bar_base_t){-1, NULL, NO, YES});
     x += sectionW + gap;
   }
 
