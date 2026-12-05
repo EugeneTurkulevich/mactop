@@ -3798,7 +3798,12 @@ PowerMetrics samplePowerMetrics(int durationMs) {
         // under full Foundation Models load — handle it as the combined total.
         if (stateCount > 1 && strcmp(sub, "AF BW") == 0 &&
             isAneBwDirectionChannel(chn)) {
-          double avgGBs = stateBinAverage(item, false);
+          // The lowest bin counts as 0, as it does for the DRAM histograms:
+          // it is the floor bin, where an idle link sits. Read at its label
+          // it gave an M5 Max 8 GB/s of ANE traffic (2 GB/s for each of two
+          // links, read and write) for as long as the engine was awake,
+          // whether or not anything moved.
+          double avgGBs = stateBinAverage(item, true);
           if (avgGBs > 0) {
             // Scale by the measured sample window (actualDurationNs), not the
             // requested durationMs: Go divides these bytes by the measured
