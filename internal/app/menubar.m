@@ -62,6 +62,10 @@ typedef struct {
   int fan_count;
   int fan_rpm[4];
   char fan_name[4][32];
+  int temp_group_count;
+  char temp_group_id[6][8];
+  double temp_group_avg[6];
+  double temp_group_max[6];
 } menubar_metrics_t;
 
 // Config passed from Go
@@ -597,13 +601,15 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *cpuEClusterItem;
 @property(strong, nonatomic) MactopRow *cpuPClusterItem;
 @property(strong, nonatomic) MactopRow *cpuSClusterItem;
-@property(strong, nonatomic) MactopRow *cpuWattsItem;
-@property(strong, nonatomic) MactopRow *cpuTempItem;
-@property(strong, nonatomic) MactopRow *aneWattsItem;
+@property(strong, nonatomic) MactopRow *thermalHeaderItem;
+@property(strong, nonatomic) MactopRow *tempCpuItem;
+@property(strong, nonatomic) MactopRow *tempEItem;
+@property(strong, nonatomic) MactopRow *tempPItem;
+@property(strong, nonatomic) MactopRow *tempSItem;
+@property(strong, nonatomic) MactopRow *tempGpuItem;
+@property(strong, nonatomic) MactopRow *tempSsdItem;
 @property(strong, nonatomic) MactopRow *gpuUsageItem;
 @property(strong, nonatomic) MactopRow *gpuEffectiveItem;
-@property(strong, nonatomic) MactopRow *gpuWattsItem;
-@property(strong, nonatomic) MactopRow *gpuTempItem;
 @property(strong, nonatomic) MactopRow *gpuTflopsItem;
 @property(strong, nonatomic) MactopRow *memUsageItem;
 @property(strong, nonatomic) MactopRow *memSwapItem;
@@ -619,7 +625,6 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *powerGpuItem;
 @property(strong, nonatomic) MactopRow *powerAneItem;
 @property(strong, nonatomic) MactopRow *powerDramItem;
-@property(strong, nonatomic) MactopRow *thermalItem;
 @property(strong, nonatomic) MactopRow *cpuESparkItem;
 @property(strong, nonatomic) MactopRow *cpuPSparkItem;
 @property(strong, nonatomic) MactopRow *cpuSSparkItem;
@@ -3094,19 +3099,30 @@ static void buildMenu(void) {
         makeMetricItem(localize(@"Menu_SCluster"), dash);
     g_delegate.cpuSClusterItem.hidden =
         YES; // Hidden until S-cluster data arrives
-    g_delegate.cpuWattsItem = makeMetricItem(localize(@"Menu_Power"), dash);
-    g_delegate.cpuTempItem = makeMetricItem(localize(@"Menu_Temp"), dash);
 
-    MactopRow *aneHeader = makeHeaderItem(localize(@"Overlay_ANE"));
-    g_delegate.aneWattsItem = makeMetricItem(localize(@"Menu_Power"), dash);
+    // Power and temperature each have one list for the whole machine, so
+    // the sections of the parts do not repeat them. That leaves the Neural
+    // Engine, which had nothing else, without a section: its power is in
+    // the power list.
+    g_delegate.thermalHeaderItem =
+        makeHeaderItem(chartTitle(@"Menu_Thermal").localizedUppercaseString);
+    g_delegate.tempCpuItem = makeMetricItem(withColon(@"Menu_CPU"), dash);
+    g_delegate.tempEItem = makeMetricItem(localize(@"Menu_ECluster"), dash);
+    g_delegate.tempPItem = makeMetricItem(localize(@"Menu_PCluster"), dash);
+    g_delegate.tempSItem = makeMetricItem(localize(@"Menu_SCluster"), dash);
+    g_delegate.tempGpuItem = makeMetricItem(withColon(@"Menu_GPU"), dash);
+    g_delegate.tempSsdItem = makeMetricItem(@"SSD:", dash);
+    // Until a sample brings their temperatures.
+    g_delegate.tempEItem.hidden = YES;
+    g_delegate.tempPItem.hidden = YES;
+    g_delegate.tempSItem.hidden = YES;
+    g_delegate.tempSsdItem.hidden = YES;
 
     MactopRow *gpuHeader = makeHeaderItem(localize(@"Menu_GPU"));
     g_delegate.gpuUsageItem = makeMetricItem(localize(@"Menu_Usage"), dash);
     g_delegate.gpuEffectiveItem =
         makeMetricItem(localize(@"Menu_Effective"), dash);
-    g_delegate.gpuWattsItem = makeMetricItem(localize(@"Menu_Power"), dash);
     g_delegate.gpuTflopsItem = makeMetricItem(localize(@"Menu_TFLOPs"), dash);
-    g_delegate.gpuTempItem = makeMetricItem(localize(@"Menu_Temp"), dash);
 
     MactopRow *memHeader = makeHeaderItem(localize(@"Menu_MEMORY"));
     g_delegate.memUsageItem = makeMetricItem(localize(@"Menu_RAM"), dash);
@@ -3130,7 +3146,6 @@ static void buildMenu(void) {
     g_delegate.powerGpuItem = makeMetricItem(withColon(@"Menu_GPU"), dash);
     g_delegate.powerAneItem = makeMetricItem(withColon(@"Overlay_ANE"), dash);
     g_delegate.powerDramItem = makeMetricItem(withColon(@"Overlay_DRAM"), dash);
-    g_delegate.thermalItem = makeMetricItem(localize(@"Menu_Thermal"), dash);
 
     g_delegate.fanHeaderItem = makeHeaderItem(localize(@"Menu_FANS"));
     NSString * (^fanLabel)(int) = ^(int index) {
@@ -3240,10 +3255,13 @@ static void buildMenu(void) {
         @[
           cpuHeader, g_delegate.cpuUsageItem, g_delegate.cpuEffectiveItem,
           g_delegate.cpuEClusterItem, g_delegate.cpuPClusterItem,
-          g_delegate.cpuSClusterItem, g_delegate.cpuWattsItem,
-          g_delegate.cpuTempItem
+          g_delegate.cpuSClusterItem
         ],
-        @[ aneHeader, g_delegate.aneWattsItem ],
+        @[
+          g_delegate.thermalHeaderItem, g_delegate.tempCpuItem,
+          g_delegate.tempEItem, g_delegate.tempPItem, g_delegate.tempSItem,
+          g_delegate.tempGpuItem, g_delegate.tempSsdItem
+        ],
         @[
           g_delegate.fanHeaderItem, g_delegate.fan0Item, g_delegate.fan1Item,
           g_delegate.fan2Item, g_delegate.fan3Item
@@ -3252,8 +3270,7 @@ static void buildMenu(void) {
       @[
         @[
           gpuHeader, g_delegate.gpuUsageItem, g_delegate.gpuEffectiveItem,
-          g_delegate.gpuWattsItem, g_delegate.gpuTflopsItem,
-          g_delegate.gpuTempItem
+          g_delegate.gpuTflopsItem
         ],
         @[
           memHeader, g_delegate.memUsageItem, g_delegate.memSwapItem,
@@ -3265,8 +3282,7 @@ static void buildMenu(void) {
         @[
           powerHeader, g_delegate.powerTotalItem, g_delegate.powerPackageItem,
           g_delegate.powerCpuItem, g_delegate.powerGpuItem,
-          g_delegate.powerAneItem, g_delegate.powerDramItem,
-          g_delegate.thermalItem
+          g_delegate.powerAneItem, g_delegate.powerDramItem
         ],
         @[
           netHeader, g_delegate.netItem, g_delegate.netOutItem,
@@ -3805,16 +3821,44 @@ static void updateFanOverlay(void) {
                                          clusterActive[2],
                                          clusterEffective[2])];
     }
-    v = (MactopMetricView *)self.cpuWattsItem.view;
-    [v setTwoToneLabel:localize(@"Menu_Power")
-                 value:panelWatts(metrics.cpu_watts)];
-    v = (MactopMetricView *)self.cpuTempItem.view;
-    [v setTwoToneLabel:localize(@"Menu_Temp")
-                 value:[NSString stringWithFormat:@"%.1f°C", metrics.cpu_temp]];
 
-    v = (MactopMetricView *)self.aneWattsItem.view;
-    [v setTwoToneLabel:localize(@"Menu_Power")
-                 value:panelWatts(metrics.ane_watts)];
+    // Temperatures: the thermal state in the section's header, the CPU and
+    // GPU figures the status item also uses, and under them the parts whose
+    // sensors could be told apart, as mean/highest.
+    MactopLabelView *thermalHeader =
+        (MactopLabelView *)self.thermalHeaderItem.view;
+    thermalHeader.label.stringValue = [NSString
+        stringWithFormat:@"%@ \u00B7 %s",
+                         chartTitle(@"Menu_Thermal").localizedUppercaseString,
+                         metrics.thermal_state];
+    v = (MactopMetricView *)self.tempCpuItem.view;
+    [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Menu_CPU")]
+                 value:[NSString stringWithFormat:@"%.1f°C", metrics.cpu_temp]];
+    v = (MactopMetricView *)self.tempGpuItem.view;
+    [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Menu_GPU")]
+                 value:[NSString stringWithFormat:@"%.1f°C", metrics.gpu_temp]];
+    NSDictionary<NSString *, NSArray *> *tempRows = @{
+      @"e" : @[ self.tempEItem, localize(@"Menu_ECluster") ],
+      @"p" : @[ self.tempPItem, localize(@"Menu_PCluster") ],
+      @"s" : @[ self.tempSItem, localize(@"Menu_SCluster") ],
+      @"ssd" : @[ self.tempSsdItem, @"SSD:" ]
+    };
+    for (NSString *groupID in tempRows)
+      ((MactopRow *)tempRows[groupID][0]).hidden = YES;
+    for (int i = 0; i < metrics.temp_group_count && i < 6; i++) {
+      NSArray *row =
+          tempRows[[NSString stringWithUTF8String:metrics.temp_group_id[i]]];
+      if (!row)
+        continue;
+      MactopRow *item = row[0];
+      item.hidden = NO;
+      [(MactopMetricView *)item.view
+          setTwoToneLabel:row[1]
+                    value:[NSString
+                              stringWithFormat:@"%.1f/%.1f°C",
+                                               metrics.temp_group_avg[i],
+                                               metrics.temp_group_max[i]]];
+    }
 
     v = (MactopMetricView *)self.gpuUsageItem.view;
     [v setTwoToneLabel:localize(@"Menu_Usage")
@@ -3825,9 +3869,6 @@ static void updateFanOverlay(void) {
     [v setTwoToneLabel:localize(@"Menu_Effective")
                  value:[NSString stringWithFormat:@"%.1f%%",
                                                   metrics.gpu_effective_percent]];
-    v = (MactopMetricView *)self.gpuWattsItem.view;
-    [v setTwoToneLabel:localize(@"Menu_Power")
-                 value:panelWatts(metrics.gpu_watts)];
     // tflops_fp32 is the figure at the top GPU clock, so it has to be scaled by
     // effective usage (busy share x current/top frequency). Plain usage would
     // report 30% busy at an idle clock the same as 30% busy at full clock.
@@ -3837,9 +3878,6 @@ static void updateFanOverlay(void) {
     [v setTwoToneLabel:localize(@"Menu_TFLOPs")
                  value:[NSString stringWithFormat:@"%.2f / %.2f FP32", activeTF,
                                                   metrics.tflops_fp32]];
-    v = (MactopMetricView *)self.gpuTempItem.view;
-    [v setTwoToneLabel:localize(@"Menu_Temp")
-                 value:[NSString stringWithFormat:@"%.1f°C", metrics.gpu_temp]];
 
     double memUsedGB =
         (double)metrics.mem_used_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -3902,9 +3940,6 @@ static void updateFanOverlay(void) {
     v = (MactopMetricView *)self.powerDramItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Overlay_Memory")]
                  value:panelWatts(metrics.dram_watts)];
-    v = (MactopMetricView *)self.thermalItem.view;
-    [v setTwoToneLabel:localize(@"Menu_Thermal")
-                 value:[NSString stringWithUTF8String:metrics.thermal_state]];
 
     // Fan data — show/hide individual items based on count
     MactopRow *fanItems[4] = {self.fan0Item, self.fan1Item, self.fan2Item, self.fan3Item};
