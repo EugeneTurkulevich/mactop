@@ -10,6 +10,7 @@ func TestMenubarTempGroups(t *testing.T) {
 		{Key: "Tm00", Value: 44}, {Key: "Tm04", Value: 46},
 		{Key: "Ts00", Value: 48}, {Key: "Tg08", Value: 43},
 		{Key: "TN00", Value: 30}, {Key: "TH0a", Value: 32},
+		{Key: "TD00", Value: 24}, {Key: "TD24", Value: 28},
 		// Readings that are not temperatures.
 		{Key: "Tp0C", Value: 99.9 + 20}, {Key: "Tm08", Value: 0},
 		{Key: "TN01", Value: -306783232}, {Key: "TH0b", Value: 1},
@@ -20,6 +21,7 @@ func TestMenubarTempGroups(t *testing.T) {
 		{ID: "p", Avg: 45, Max: 46},
 		{ID: "s", Avg: 55, Max: 60},
 		{ID: "ssd", Avg: 31, Max: 32},
+		{ID: "display", Avg: 26, Max: 28},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d groups %+v, want %d", len(got), got, len(want))

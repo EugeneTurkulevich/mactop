@@ -133,7 +133,7 @@ type MenuBarMetricsPayload struct {
 // MenuBarTempGroup is the temperature of one part of the machine: the mean
 // and the highest of its sensors.
 type MenuBarTempGroup struct {
-	ID  string  `json:"id"` // "e", "p", "s" for the CPU clusters, "ssd"
+	ID  string  `json:"id"` // "e", "p", "s" for the CPU clusters, "ssd", "display"
 	Avg float64 `json:"avg"`
 	Max float64 `json:"max"`
 }
@@ -155,7 +155,10 @@ type MenuBarTempGroup struct {
 //     is not shown.
 //
 // "TN"/"TH" stay level under CPU and GPU load, as storage would; that they
-// are the SSD was not checked with a load of its own.
+// are the SSD was not checked with a load of its own. Nor was "TD" checked
+// to be the display: its keys did not move by half a degree while the GPU
+// heated the chip by 45 C, which puts them outside the body, and fifteen of
+// them are numbered as a grid of three rows by five, like backlight zones.
 func menubarTempGroupID(key string, sysInfo SystemInfo) string {
 	if len(key) != 4 || key[0] != 'T' {
 		return ""
@@ -177,6 +180,8 @@ func menubarTempGroupID(key string, sysInfo SystemInfo) string {
 		}
 	case 'N', 'H':
 		return "ssd"
+	case 'D':
+		return "display"
 	}
 	return ""
 }
@@ -185,7 +190,7 @@ func menubarTempGroupID(key string, sysInfo SystemInfo) string {
 // in the order it shows them. Readings outside 10..115 C are dropped: the
 // list has keys that read 0, 1, 99.9 or -3e8 all the time.
 func menubarTempGroups(sensors []TempSensor, sysInfo SystemInfo) []MenuBarTempGroup {
-	order := []string{"e", "p", "s", "ssd"}
+	order := []string{"e", "p", "s", "ssd", "display"}
 	sum := map[string]float64{}
 	top := map[string]float64{}
 	count := map[string]int{}
