@@ -3414,10 +3414,26 @@ void cleanupMenuBar(void) {
 static menubar_metrics_t g_statusMetrics;
 static BOOL g_haveStatusMetrics = NO;
 
-// The engine counts as working when it draws power or holds a raised
-// performance floor; either alone can lag the other by a sample.
+// Whether the engine is working. Its power says so directly. The other
+// signal there is, a raised performance floor on its link, is held for
+// seconds after a job of a few milliseconds: a Quick Look preview that cost
+// 20 mJ kept it up for five. So the floor only counts until this run has
+// seen the engine draw power at all, which is when it is known that power
+// is reported on this machine.
+static BOOL g_aneWattsSeen = NO;
 static BOOL aneIsOn(const menubar_metrics_t *m) {
-  return m->ane_percent > 0 || m->ane_watts >= 0.01;
+  if (m->ane_watts >= 0.01)
+    return YES;
+  return !g_aneWattsSeen && m->ane_percent > 0;
+}
+
+// Power for a row of the panel. Below a watt it is given in milliwatts:
+// the Neural Engine and an idle GPU spend most of their time there, and
+// "0.02 W" for a second is easy to take for nothing.
+static NSString *panelWatts(double watts) {
+  if (watts < 0.9995)
+    return [NSString stringWithFormat:@"%.0f mW", MAX(0.0, watts) * 1000.0];
+  return [NSString stringWithFormat:@"%.2f W", watts];
 }
 
 static int fastestFanRpm(const menubar_metrics_t *m, int limit) {
@@ -3648,6 +3664,8 @@ static void updateFanOverlay(void) {
     sample[SeriesGPUPlain] = metrics.gpu_percent;
     sample[SeriesGPUFreq] = metrics.gpu_freq_mhz;
     g_gpuFreqMaxMHz = metrics.gpu_freq_max_mhz;
+    if (metrics.ane_watts > 0)
+      g_aneWattsSeen = YES;
     BOOL aneOn = aneIsOn(&metrics);
     sample[SeriesANE] = aneOn ? 1 : 0;
     sample[SeriesMem] = memPct;
@@ -3729,16 +3747,14 @@ static void updateFanOverlay(void) {
     }
     v = (MactopMetricView *)self.cpuWattsItem.view;
     [v setTwoToneLabel:localize(@"Menu_Power")
-                 value:[NSString
-                           stringWithFormat:@"%.2f W", metrics.cpu_watts]];
+                 value:panelWatts(metrics.cpu_watts)];
     v = (MactopMetricView *)self.cpuTempItem.view;
     [v setTwoToneLabel:localize(@"Menu_Temp")
                  value:[NSString stringWithFormat:@"%.1f°C", metrics.cpu_temp]];
 
     v = (MactopMetricView *)self.aneWattsItem.view;
     [v setTwoToneLabel:localize(@"Menu_Power")
-                 value:[NSString
-                           stringWithFormat:@"%.2f W", metrics.ane_watts]];
+                 value:panelWatts(metrics.ane_watts)];
 
     v = (MactopMetricView *)self.gpuUsageItem.view;
     [v setTwoToneLabel:localize(@"Menu_Usage")
@@ -3751,8 +3767,7 @@ static void updateFanOverlay(void) {
                                                   metrics.gpu_effective_percent]];
     v = (MactopMetricView *)self.gpuWattsItem.view;
     [v setTwoToneLabel:localize(@"Menu_Power")
-                 value:[NSString
-                           stringWithFormat:@"%.2f W", metrics.gpu_watts]];
+                 value:panelWatts(metrics.gpu_watts)];
     // tflops_fp32 is the figure at the top GPU clock, so it has to be scaled by
     // effective usage (busy share x current/top frequency). Plain usage would
     // report 30% busy at an idle clock the same as 30% busy at full clock.
@@ -3811,28 +3826,22 @@ static void updateFanOverlay(void) {
 
     v = (MactopMetricView *)self.powerTotalItem.view;
     [v setTwoToneLabel:localize(@"Menu_Total")
-                 value:[NSString
-                           stringWithFormat:@"%.2f W", metrics.total_watts]];
+                 value:panelWatts(metrics.total_watts)];
     v = (MactopMetricView *)self.powerPackageItem.view;
     [v setTwoToneLabel:localize(@"Menu_System")
-                 value:[NSString
-                           stringWithFormat:@"%.2f W", metrics.package_watts]];
+                 value:panelWatts(metrics.package_watts)];
     v = (MactopMetricView *)self.powerCpuItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Menu_CPU")]
-                 value:[NSString
-                           stringWithFormat:@"%.2f W", metrics.cpu_watts]];
+                 value:panelWatts(metrics.cpu_watts)];
     v = (MactopMetricView *)self.powerGpuItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Menu_GPU")]
-                 value:[NSString
-                           stringWithFormat:@"%.2f W", metrics.gpu_watts]];
+                 value:panelWatts(metrics.gpu_watts)];
     v = (MactopMetricView *)self.powerAneItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Overlay_ANE")]
-                 value:[NSString
-                           stringWithFormat:@"%.2f W", metrics.ane_watts]];
+                 value:panelWatts(metrics.ane_watts)];
     v = (MactopMetricView *)self.powerDramItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Overlay_Memory")]
-                 value:[NSString
-                           stringWithFormat:@"%.2f W", metrics.dram_watts]];
+                 value:panelWatts(metrics.dram_watts)];
     v = (MactopMetricView *)self.thermalItem.view;
     [v setTwoToneLabel:localize(@"Menu_Thermal")
                  value:[NSString stringWithUTF8String:metrics.thermal_state]];
