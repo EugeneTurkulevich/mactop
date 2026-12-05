@@ -396,19 +396,53 @@ static NSColor *menuBarLabelColor(void) {
 // Colors for the status item image. With system colors the image is a
 // template: only alpha matters and macOS tints it black or white to suit
 // whatever is behind the menu bar.
+//
+// A template cannot carry a colour, and memory pressure is shown as one. So
+// while the pressure is raised the image is drawn as an ordinary one, in the
+// black or white the menu bar would have tinted it, and only the memory bar
+// differs.
+static int g_statusPressureLevel = 0;
+static BOOL g_statusBarIsDark = NO;
+// Set while the memory bar is drawn, to the colour it takes instead of ink.
+static NSColor *g_statusFillOverride = nil;
+
+// The colour of the memory bar under pressure: yellow at the kernel's
+// warning level, red at critical, as Activity Monitor's graph has them. Nil
+// while the pressure is normal.
+static NSColor *memoryPressureColor(void) {
+  if (g_statusPressureLevel >= 4)
+    return [NSColor systemRedColor];
+  if (g_statusPressureLevel >= 2)
+    return [NSColor systemYellowColor];
+  return nil;
+}
+// Whether the status image is a template: with system colours, unless the
+// memory bar has a warning to show.
+static BOOL statusImageIsTemplate(void) {
+  return useSystemColors() &&
+         !(g_config.show_memory && memoryPressureColor() != nil);
+}
+// What a template's black stands for.
+static NSColor *statusInkColor(void) {
+  if (statusImageIsTemplate() || !g_statusBarIsDark)
+    return [NSColor blackColor];
+  return [NSColor whiteColor];
+}
 static NSColor *statusTextColor(void) {
-  return useSystemColors() ? [NSColor blackColor] : menuBarLabelColor();
+  return useSystemColors() ? statusInkColor() : menuBarLabelColor();
 }
 static NSColor *statusBarFillColor(NSColor *configured) {
-  return useSystemColors() ? [NSColor blackColor] : configured;
+  if (g_statusFillOverride)
+    return g_statusFillOverride;
+  return useSystemColors() ? statusInkColor() : configured;
 }
 // The lighter fill drawn under the solid one when a bar shows two values.
 static NSColor *statusBarBaseFillColor(NSColor *configured) {
-  return useSystemColors() ? [NSColor colorWithWhite:0.0 alpha:0.4]
+  return useSystemColors() ? [statusInkColor() colorWithAlphaComponent:0.4]
                            : [configured colorWithAlphaComponent:0.4];
 }
 static NSColor *statusBarTrackColor(void) {
-  return useSystemColors() ? [NSColor colorWithWhite:0.0 alpha:0.25]
+  return useSystemColors() ? [statusInkColor() colorWithAlphaComponent:0.25]
                            : [NSColor colorWithWhite:0.5 alpha:0.2];
 }
 
@@ -1723,9 +1757,11 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
     x += aneSectionW + gap;
   }
   if (g_config.show_memory) {
+    g_statusFillOverride = memoryPressureColor();
     drawHBar(@"M", memPct, memColor(), x, barY, barW, barH,
              g_config.show_percent, NULL, 0,
              (bar_base_t){-1, NULL, NO, YES});
+    g_statusFillOverride = nil;
     x += sectionW + gap;
   }
 
@@ -1773,7 +1809,7 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
   }
 
   [img unlockFocus];
-  [img setTemplate:useSystemColors()];
+  [img setTemplate:statusImageIsTemplate()];
   return img;
 }
 
@@ -3888,6 +3924,16 @@ static void renderStatusImage(void) {
   if (!g_haveStatusMetrics || !g_delegate.statusItem)
     return;
   const menubar_metrics_t *m = &g_statusMetrics;
+  g_statusPressureLevel = m->mem_pressure_level;
+  g_statusBarIsDark = NO;
+  if (@available(macOS 10.14, *)) {
+    NSAppearanceName match =
+        [g_delegate.statusItem.button.effectiveAppearance
+            bestMatchFromAppearancesWithNames:@[
+              NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+            ]];
+    g_statusBarIsDark = [match isEqualToString:NSAppearanceNameDarkAqua];
+  }
   // What the bars and percentages show for CPU and GPU: plain usage, or
   // usage scaled by current/top frequency when the option is on.
   BOOL effective = g_config.show_effective != 0;
