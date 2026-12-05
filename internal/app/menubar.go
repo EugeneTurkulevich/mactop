@@ -55,6 +55,10 @@ typedef struct {
     int fan_count;
     int fan_rpm[4];
     char fan_name[4][32];
+    int temp_group_count;
+    char temp_group_id[6][8];
+    double temp_group_avg[6];
+    double temp_group_max[6];
 } menubar_metrics_t;
 
 typedef struct {
@@ -121,10 +125,109 @@ type MenuBarMetricsPayload struct {
 	ThermalLevel   int            `json:"thermal_level"` // 0=nominal, 1=moderate, 2=heavy, 3=trapping, 4=sleeping
 	RDMAStatus     string         `json:"rdma_status"`
 	TotalPower     float64        `json:"total_power"`
+	// Present only in the samples that read the full sensor list; the worker
+	// keeps showing the last ones in between.
+	TempGroups []MenuBarTempGroup `json:"temp_groups,omitempty"`
+}
+
+// MenuBarTempGroup is the temperature of one part of the machine: the mean
+// and the highest of its sensors.
+type MenuBarTempGroup struct {
+	ID  string  `json:"id"` // "e", "p", "s" for the CPU clusters, "ssd"
+	Avg float64 `json:"avg"`
+	Max float64 `json:"max"`
+}
+
+// menubarTempGroupID says which part of the machine an SMC temperature key
+// belongs to, or "" when it is not one the panel shows.
+//
+// The TUI's table goes by the second letter of the key and was written for
+// chips with efficiency and performance cores. On an M5 Max, loading one
+// cluster at a time (2026-12-05) showed it does not hold there:
+//   - "Tp" rises fastest under a load on the super cores alone (+27..35 C
+//     against +10..13 C for everything else) and less once the performance
+//     cores are loaded too, so it is the super cluster, which the TUI calls
+//     P-Core;
+//   - "Tm" is the only group that rises further when the performance cores
+//     join in (+6 C), so it is taken for that cluster, which the TUI calls
+//     Memory;
+//   - "Ts", the TUI's S-Core, follows its neighbours whatever is loaded and
+//     is not shown.
+//
+// "TN"/"TH" stay level under CPU and GPU load, as storage would; that they
+// are the SSD was not checked with a load of its own.
+func menubarTempGroupID(key string, sysInfo SystemInfo) string {
+	if len(key) != 4 || key[0] != 'T' {
+		return ""
+	}
+	super := sysInfo.SCoreCount > 0
+	switch key[1] {
+	case 'p':
+		if super {
+			return "s"
+		}
+		return "p"
+	case 'm':
+		if super && sysInfo.PCoreCount > 0 {
+			return "p"
+		}
+	case 'e':
+		if sysInfo.ECoreCount > 0 {
+			return "e"
+		}
+	case 'N', 'H':
+		return "ssd"
+	}
+	return ""
+}
+
+// menubarTempGroups reduces the sensor list to the groups the panel shows,
+// in the order it shows them. Readings outside 10..115 C are dropped: the
+// list has keys that read 0, 1, 99.9 or -3e8 all the time.
+func menubarTempGroups(sensors []TempSensor, sysInfo SystemInfo) []MenuBarTempGroup {
+	order := []string{"e", "p", "s", "ssd"}
+	sum := map[string]float64{}
+	top := map[string]float64{}
+	count := map[string]int{}
+	for _, sensor := range sensors {
+		id := menubarTempGroupID(sensor.Key, sysInfo)
+		if id == "" || sensor.Value < 10 || sensor.Value > 115 {
+			continue
+		}
+		sum[id] += sensor.Value
+		count[id]++
+		if sensor.Value > top[id] {
+			top[id] = sensor.Value
+		}
+	}
+	var groups []MenuBarTempGroup
+	for _, id := range order {
+		if count[id] > 0 {
+			groups = append(groups, MenuBarTempGroup{ID: id, Avg: sum[id] / float64(count[id]), Max: top[id]})
+		}
+	}
+	return groups
+}
+
+// menubarTempsDue reports whether this sample should read the full sensor
+// list for the panel's temperature rows. Every key is an SMC round trip, so
+// it is done for one sample in five: temperatures move slowly, and reading
+// them every time cost the agent about a seventh more CPU.
+var menubarTempTick int
+
+func menubarTempsDue() bool {
+	if menubarMetricsEncoder == nil {
+		return false
+	}
+	menubarTempTick++
+	return menubarTempTick%5 == 1
 }
 
 // The top GPU frequency is a property of the chip, so it is read once.
 var menubarGPUMaxMHz = sync.OnceValue(GetGPUMaxFreqMHz)
+
+// Temperature groups last received by the worker.
+var cachedMenuBarTempGroups []MenuBarTempGroup
 
 // Cached values for TUI+menubar dual mode
 var (
@@ -426,6 +529,29 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	}
 	cm.rdma_status[len(rdmaBytes)] = 0
 
+	// Temperature groups: the last ones read, see MenuBarMetricsPayload.
+	if len(p.TempGroups) > 0 {
+		cachedMenuBarTempGroups = p.TempGroups
+	}
+	groupCount := len(cachedMenuBarTempGroups)
+	if groupCount > 6 {
+		groupCount = 6
+	}
+	cm.temp_group_count = C.int(groupCount)
+	for i := 0; i < groupCount; i++ {
+		group := cachedMenuBarTempGroups[i]
+		idBytes := []byte(group.ID)
+		if len(idBytes) > 7 {
+			idBytes = idBytes[:7]
+		}
+		for j, b := range idBytes {
+			cm.temp_group_id[i][j] = C.char(b)
+		}
+		cm.temp_group_id[i][len(idBytes)] = 0
+		cm.temp_group_avg[i] = C.double(group.Avg)
+		cm.temp_group_max[i] = C.double(group.Max)
+	}
+
 	// Fans
 	fanCount := len(p.CPUMetrics.Fans)
 	if fanCount > 4 {
@@ -505,6 +631,7 @@ func pushMenuBarMetricsToWorker(sm SocMetrics, cpuMetrics CPUMetrics, gpuMetrics
 		ThermalLevel:   int(getThermalStateLevel()),
 		RDMAStatus:     rdmaStatus,
 		TotalPower:     sm.TotalPower,
+		TempGroups:     menubarTempGroups(cpuMetrics.TempSensors, sysInfo),
 	}
 
 	if err := menubarMetricsEncoder.Encode(payload); err != nil {
