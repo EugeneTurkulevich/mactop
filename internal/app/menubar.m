@@ -71,6 +71,9 @@ typedef struct {
   char mem_pressure_state[24];
   int battery_present;
   double battery_watts;
+  int adapter_shown;
+  double adapter_in_watts;
+  int adapter_rated_watts;
   char disk_name[32];
   double disk_free_gb;
   double disk_total_gb;
@@ -664,6 +667,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *powerAneItem;
 @property(strong, nonatomic) MactopRow *powerDramItem;
 @property(strong, nonatomic) MactopRow *powerBatteryItem;
+@property(strong, nonatomic) MactopRow *powerAdapterItem;
 @property(strong, nonatomic) MactopRow *cpuESparkItem;
 @property(strong, nonatomic) MactopRow *cpuPSparkItem;
 @property(strong, nonatomic) MactopRow *cpuSSparkItem;
@@ -2760,6 +2764,15 @@ static void syncDisplayFPSCounter(BOOL retry) {
   if (g_displayFPSState > 0 || (g_displayFPSState < 0 && !retry))
     return;
   g_displayFPSState = startDisplayFPSCounter() == 0 ? 1 : -1;
+  // The stream is refused without a word when the permission is missing,
+  // and the process is not even listed in System Settings until it has
+  // asked. Ask once: the system shows its dialog the first time and does
+  // nothing after that.
+  static BOOL asked = NO;
+  if (g_displayFPSState < 0 && !asked && !CGPreflightScreenCaptureAccess()) {
+    asked = YES;
+    CGRequestScreenCaptureAccess();
+  }
 }
 
 // ---- Process list ----
@@ -3551,6 +3564,9 @@ static void buildMenu(void) {
     g_delegate.powerBatteryItem =
         makeMetricItem(withColon(@"Info_Battery"), dash);
     g_delegate.powerBatteryItem.hidden = YES;
+    g_delegate.powerAdapterItem =
+        makeMetricItem(withColon(@"Info_PowerSupply"), dash);
+    g_delegate.powerAdapterItem.hidden = YES;
 
     g_delegate.fanHeaderItem = makeHeaderItem(localize(@"Menu_FANS"));
     NSString * (^fanLabel)(int) = ^(int index) {
@@ -3703,7 +3719,7 @@ static void buildMenu(void) {
           powerHeader, g_delegate.powerTotalItem, g_delegate.powerPackageItem,
           g_delegate.powerCpuItem, g_delegate.powerGpuItem,
           g_delegate.powerAneItem, g_delegate.powerDramItem,
-          g_delegate.powerBatteryItem
+          g_delegate.powerBatteryItem, g_delegate.powerAdapterItem
         ],
         @[
           netHeader, g_delegate.netItem, g_delegate.netOutItem,
@@ -4449,6 +4465,21 @@ static void updateFanOverlay(void) {
       v = (MactopMetricView *)self.powerBatteryItem.view;
       [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Info_Battery")]
                    value:[sign stringByAppendingString:panelWatts(fabs(bw))]];
+    }
+
+    // What the adapter gives, out of what it can. Sent only while that is
+    // not simply the System figure above: while the battery charges, or
+    // makes up for an adapter too small for the load.
+    self.powerAdapterItem.hidden = !metrics.adapter_shown;
+    if (metrics.adapter_shown) {
+      v = (MactopMetricView *)self.powerAdapterItem.view;
+      [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Info_PowerSupply")]
+                   value:metrics.adapter_rated_watts > 0
+                             ? [NSString
+                                   stringWithFormat:@"%.1f / %d W",
+                                                    metrics.adapter_in_watts,
+                                                    metrics.adapter_rated_watts]
+                             : panelWatts(metrics.adapter_in_watts)];
     }
 
     // Fan data — show/hide individual items based on count
