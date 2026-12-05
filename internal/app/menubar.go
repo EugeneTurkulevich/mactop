@@ -64,6 +64,9 @@ typedef struct {
     char mem_pressure_state[24];
     int battery_present;
     double battery_watts;
+    int adapter_shown;
+    double adapter_in_watts;
+    int adapter_rated_watts;
     char disk_name[32];
     double disk_free_gb;
     double disk_total_gb;
@@ -163,6 +166,11 @@ type MenuBarSlowInfo struct {
 	// battery item shows that right beside this one.
 	BatteryPresent bool    `json:"battery_present"`
 	BatteryWatts   float64 `json:"battery_watts"`
+	// Power coming in from the adapter and its rating, sent as shown only
+	// while the first differs from what the system draws.
+	AdapterShown      bool    `json:"adapter_shown"`
+	AdapterInWatts    float64 `json:"adapter_in_watts"`
+	AdapterRatedWatts int     `json:"adapter_rated_watts"`
 	// The startup volume.
 	DiskName    string  `json:"disk_name"`
 	DiskFreeGB  float64 `json:"disk_free_gb"`
@@ -188,6 +196,11 @@ func currentMenuBarSlowInfo() MenuBarSlowInfo {
 	if bat := GetBatteryInfo(); bat.Present {
 		info.BatteryPresent = true
 		info.BatteryWatts = bat.PowerWatts
+	}
+	if adapter, ok := GetAdapterPower(); ok && adapterWorthShowing(adapter, info.BatteryWatts) {
+		info.AdapterShown = true
+		info.AdapterInWatts = adapter.InWatts
+		info.AdapterRatedWatts = adapter.RatedWatts
 	}
 	if volumes := getVolumes(); len(volumes) > 0 {
 		info.DiskName = volumes[0].Name
@@ -637,6 +650,9 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	copyToCChars(cm.mem_pressure_state[:], p.MemMetrics.PressureState)
 	cm.battery_present = C.int(boolToInt(&p.Slow.BatteryPresent, 0))
 	cm.battery_watts = C.double(p.Slow.BatteryWatts)
+	cm.adapter_shown = C.int(boolToInt(&p.Slow.AdapterShown, 0))
+	cm.adapter_in_watts = C.double(p.Slow.AdapterInWatts)
+	cm.adapter_rated_watts = C.int(p.Slow.AdapterRatedWatts)
 	copyToCChars(cm.disk_name[:], p.Slow.DiskName)
 	cm.disk_free_gb = C.double(p.Slow.DiskFreeGB)
 	cm.disk_total_gb = C.double(p.Slow.DiskTotalGB)
