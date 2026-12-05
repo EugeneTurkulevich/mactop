@@ -151,7 +151,12 @@ typedef enum {
   SeriesDiskRead,
   SeriesDiskWrite,
   SeriesPowerTotal,
+  SeriesPowerCPU,
+  SeriesPowerGPU,
+  SeriesPowerANE,
+  SeriesPowerDRAM,
   SeriesCPUTemp,
+  SeriesFanRPM,
   SeriesCount
 } history_series_t;
 static const int kNoSeries = -1;
@@ -192,7 +197,7 @@ static NSFont *headerFont(void);
 static NSColor *labelDimColor(void);
 static NSColor *valueColor(void);
 static NSColor *headerColor(void);
-static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
+static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
                                    double memPct, double watts,
                                    const double *cores, int coreCount,
                                    double temp, const int *fanRpm,
@@ -244,12 +249,16 @@ static CGFloat coreBarWidth(int coreCount) {
   return width;
 }
 
-// A stopped fan reads "0RPM" rather than a lone "0": next to a temperature a
-// bare zero is not obviously a fan speed, and the unit fills about the same
+// A stopped fan reads "0 RPM" rather than a lone "0": next to a temperature
+// a bare zero is not obviously a fan speed, and the unit fills about the same
 // width as a four-digit reading.
 static NSString *fanSpeedText(int rpm) {
-  return rpm > 0 ? [NSString stringWithFormat:@"%d", rpm] : @"0RPM";
+  return rpm > 0 ? [NSString stringWithFormat:@"%d", rpm] : @"0 RPM";
 }
+
+// How far the fan symbol of the status item is turned, in degrees. It stays
+// put while the fans are stopped and is advanced by a timer while they run.
+static CGFloat g_fanAngle = 0;
 
 // ---- Panel geometry ----
 // The dropdown is a panel laid out in three columns of rows, a 2x2 grid of
@@ -587,7 +596,6 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *cpuSClusterItem;
 @property(strong, nonatomic) MactopRow *cpuWattsItem;
 @property(strong, nonatomic) MactopRow *cpuTempItem;
-@property(strong, nonatomic) MactopRow *aneUsageItem;
 @property(strong, nonatomic) MactopRow *aneWattsItem;
 @property(strong, nonatomic) MactopRow *gpuUsageItem;
 @property(strong, nonatomic) MactopRow *gpuEffectiveItem;
@@ -613,7 +621,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *cpuPSparkItem;
 @property(strong, nonatomic) MactopRow *cpuSSparkItem;
 @property(strong, nonatomic) MactopRow *gpuSparkItem;
-@property(strong, nonatomic) MactopRow *aneSparkItem;
+@property(strong, nonatomic) MactopRow *thermalSparkItem;
 @property(strong, nonatomic) MactopRow *memSparkItem;
 @property(strong, nonatomic) MactopRow *diskSparkItem;
 @property(strong, nonatomic) MactopRow *netSparkItem;
@@ -1139,6 +1147,71 @@ static MactopRow *makeChartItem(void (^draw)(MactopChartView *view,
 }
 // ---- Drawing ----
 
+// A system symbol in the colour of the status item's text; nil when the
+// system has no symbol of that name. Symbols are cached: the status item is
+// redrawn several times a second while the fan symbol turns.
+static NSImage *statusSymbol(NSString *name, CGFloat pointSize) {
+  if (@available(macOS 12.0, *)) {
+    static NSMutableDictionary<NSString *, id> *cache = nil;
+    if (!cache)
+      cache = [NSMutableDictionary dictionary];
+    NSString *key = [NSString
+        stringWithFormat:@"%@|%.1f|%@", name, pointSize, statusTextColor()];
+    id cached = cache[key];
+    if (cached)
+      return cached == [NSNull null] ? nil : cached;
+    if (cache.count > 64)
+      [cache removeAllObjects];
+    NSImage *image = [NSImage imageWithSystemSymbolName:name
+                               accessibilityDescription:nil];
+    if (image) {
+      NSImageSymbolConfiguration *config = [NSImageSymbolConfiguration
+          configurationWithPointSize:pointSize
+                              weight:NSFontWeightSemibold];
+      config = [config
+          configurationByApplyingConfiguration:
+              [NSImageSymbolConfiguration
+                  configurationWithHierarchicalColor:statusTextColor()]];
+      image = [image imageWithSymbolConfiguration:config];
+    }
+    cache[key] = image ?: (id)[NSNull null];
+    return image;
+  }
+  return nil;
+}
+
+// Size a symbol takes when fitted into `box` without being enlarged.
+static NSSize statusSymbolFit(NSImage *image, NSSize box) {
+  NSSize is = image.size;
+  if (is.width <= 0 || is.height <= 0)
+    return NSZeroSize;
+  CGFloat k = MIN(1.0, MIN(box.width / is.width, box.height / is.height));
+  return NSMakeSize(is.width * k, is.height * k);
+}
+
+// Draws a symbol centred in `box`, turned by `degrees` about its centre.
+// Returns NO when the system has no such symbol.
+static BOOL drawStatusSymbol(NSString *name, NSRect box, CGFloat pointSize,
+                             CGFloat degrees, NSCompositingOperation op) {
+  NSImage *image = statusSymbol(name, pointSize);
+  if (!image)
+    return NO;
+  NSSize ds = statusSymbolFit(image, box.size);
+  NSRect dest = NSMakeRect(NSMidX(box) - ds.width / 2.0,
+                           NSMidY(box) - ds.height / 2.0, ds.width, ds.height);
+  [NSGraphicsContext saveGraphicsState];
+  if (degrees != 0) {
+    NSAffineTransform *turn = [NSAffineTransform transform];
+    [turn translateXBy:NSMidX(box) yBy:NSMidY(box)];
+    [turn rotateByDegrees:degrees];
+    [turn translateXBy:-NSMidX(box) yBy:-NSMidY(box)];
+    [turn concat];
+  }
+  [image drawInRect:dest fromRect:NSZeroRect operation:op fraction:1.0];
+  [NSGraphicsContext restoreGraphicsState];
+  return YES;
+}
+
 // The bars are labelled with system symbols instead of the letters C/G/A/M.
 // Returns nil when the symbol is unavailable, and the letter is drawn then.
 static NSImage *barIcon(NSString *label, CGFloat pointSize) {
@@ -1152,21 +1225,7 @@ static NSImage *barIcon(NSString *label, CGFloat pointSize) {
     };
   }
   NSString *name = symbols[label];
-  if (!name)
-    return nil;
-  if (@available(macOS 12.0, *)) {
-    NSImage *image = [NSImage imageWithSystemSymbolName:name
-                               accessibilityDescription:nil];
-    NSImageSymbolConfiguration *config = [NSImageSymbolConfiguration
-        configurationWithPointSize:pointSize
-                            weight:NSFontWeightSemibold];
-    config = [config
-        configurationByApplyingConfiguration:
-            [NSImageSymbolConfiguration
-                configurationWithHierarchicalColor:statusTextColor()]];
-    return [image imageWithSymbolConfiguration:config];
-  }
-  return nil;
+  return name ? statusSymbol(name, pointSize) : nil;
 }
 
 // A second, lighter value drawn under a bar's solid fill: plain usage under
@@ -1331,22 +1390,44 @@ static void drawHBar(NSString *label, double pct, NSColor *color, CGFloat x,
   }
 }
 
-static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
+// The Neural Engine has no bar. What the system reports for it is whether it
+// is working, not how hard, so a bar only ever stood empty or full. Its
+// symbol says the same in a fraction of the room: plain while the engine is
+// idle, cut out of a filled plate while it works.
+static void drawAneIndicator(CGFloat x, CGFloat h, CGFloat fontSize, BOOL on) {
+  CGFloat box = fontSize + 2;
+  NSRect slot = NSMakeRect(x, (h - box) / 2.0, box, box);
+  if (on) {
+    [statusBarFillColor(aneColor()) set];
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(slot, -1, -1)
+                                     xRadius:3
+                                     yRadius:3] fill];
+    if (drawStatusSymbol(@"brain", NSInsetRect(slot, 1, 1), fontSize - 1, 0,
+                         NSCompositingOperationDestinationOut))
+      return;
+  } else if (drawStatusSymbol(@"brain", slot, fontSize, 0,
+                              NSCompositingOperationSourceOver)) {
+    return;
+  }
+  NSDictionary *attrs = @{
+    NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:fontSize
+                                                           weight:NSFontWeightBold],
+    NSForegroundColorAttributeName : statusTextColor()
+  };
+  NSSize ls = [@"A" sizeWithAttributes:attrs];
+  NSRect letter = NSMakeRect(NSMidX(slot) - ls.width / 2.0,
+                             NSMidY(slot) - ls.height / 2.0, ls.width,
+                             ls.height);
+  [[[NSAttributedString alloc] initWithString:@"A" attributes:attrs]
+      drawInRect:letter];
+}
+
+static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
                                    double memPct, double watts,
                                    const double *cores, int coreCount,
                                    double temp, const int *fanRpm,
                                    int fanCount, double cpuBase,
                                    double gpuBase, const double *coresBase) {
-  int barCount = 0;
-  if (g_config.show_cpu)
-    barCount++;
-  if (g_config.show_gpu)
-    barCount++;
-  if (g_config.show_ane)
-    barCount++;
-  if (g_config.show_memory)
-    barCount++;
-
   // Font sizes
   CGFloat fontSize =
       (CGFloat)(g_config.font_size > 0 ? g_config.font_size : 10);
@@ -1362,7 +1443,10 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
     h = powerFontSize + 4;
 
   CGFloat gap = (CGFloat)(g_config.item_spacing >= 0 ? g_config.item_spacing : 6);
-  CGFloat barH = h - 10; // Scale bar thickness with height
+  // Every bar is as tall as the per-core CPU bar needs to be for its
+  // columns to have some vertical resolution, so the bars line up whichever
+  // of them are shown.
+  CGFloat barH = h - 6;
   if (barH < 4)
     barH = 4;
   CGFloat barW = kStatusBarWidth;
@@ -1371,15 +1455,16 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
       g_config.show_percent ? percentColumnWidth(fontSize) : 0.0;
   CGFloat sectionW = labelW + barW + percentW;
 
-  // Split CPU bar: as wide as its cores need, and taller than the plain bars
-  // so the per-core columns have some vertical resolution.
+  // Split CPU bar: as wide as its cores need.
   BOOL splitCores = g_config.show_cpu && g_config.show_cpu_cores &&
                     cores != NULL && coreCount > 0;
   CGFloat cpuBarW = splitCores ? coreBarWidth(coreCount) : barW;
-  CGFloat cpuBarH = splitCores ? MAX(barH, h - 6) : barH;
+  CGFloat cpuBarH = barH;
   CGFloat cpuSectionW = labelW + cpuBarW + percentW;
 
   CGFloat textW = 0;
+  // A bolt before the wattage, a little lower than the digits are tall.
+  CGFloat powerIconH = powerFontSize, powerIconW = 0;
   NSString *wattStr = nil;
   NSDictionary *wattAttrs = nil;
 
@@ -1393,7 +1478,12 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
     };
     // The spacing between sections is the configured one; the text only
     // keeps a hair of room on its left so it never touches a bar.
-    textW = 2 + ceil([wattStr sizeWithAttributes:wattAttrs].width);
+    NSImage *bolt = statusSymbol(@"bolt.fill", powerFontSize - 2);
+    if (bolt)
+      powerIconW =
+          ceil(statusSymbolFit(bolt, NSMakeSize(powerIconH, powerIconH)).width) +
+          1;
+    textW = 2 + powerIconW + ceil([wattStr sizeWithAttributes:wattAttrs].width);
   }
 
   // Temperature as one large number, with up to two fan speeds stacked in a
@@ -1404,6 +1494,10 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
   NSString *tempStr = nil;
   NSDictionary *tempAttrs = nil, *fanAttrs = nil;
   CGFloat tempW = 0, fanW = 0, fanGap = 2, tempSectionW = 0;
+  // A fan symbol between the temperature and the speeds; it turns while a
+  // fan is running.
+  CGFloat fanIconSide = MIN(h - 8, powerFontSize), fanIconW = 0;
+  BOOL fansRunning = NO;
   // The numbers end flush at the right edge of the block, so it needs a
   // little room of its own before whatever comes next.
   CGFloat tempPadR = 3;
@@ -1450,15 +1544,37 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
                            startingAtIndex:0] sizeWithAttributes:fanAttrs]
                  .width;
       fanW = MAX(fanW, [fanSpeedText(0) sizeWithAttributes:fanAttrs].width);
-      tempSectionW += fanGap + fanW;
+      for (int i = 0; i < shownFans; i++)
+        fansRunning = fansRunning || fanRpm[i] > 0;
+      if (statusSymbol(@"fanblades.fill", fanIconSide - 1))
+        fanIconW = fanIconSide + fanGap;
+      tempSectionW += fanGap + fanIconW + fanW;
     }
     tempSectionW += tempPadR;
   }
 
-  CGFloat totalW =
-      barCount * sectionW + (barCount > 0 ? (barCount - 1) * gap : 0) + 4 +
-      (cpuSectionW - sectionW) * (g_config.show_cpu ? 1 : 0);
-  BOOL anySection = barCount > 0;
+  // The ANE takes the room of its symbol only; see drawAneIndicator.
+  CGFloat aneSectionW = labelW;
+  int sections = 0;
+  CGFloat sectionsW = 0;
+  if (g_config.show_cpu) {
+    sectionsW += cpuSectionW;
+    sections++;
+  }
+  if (g_config.show_gpu) {
+    sectionsW += sectionW;
+    sections++;
+  }
+  if (g_config.show_ane) {
+    sectionsW += aneSectionW;
+    sections++;
+  }
+  if (g_config.show_memory) {
+    sectionsW += sectionW;
+    sections++;
+  }
+  CGFloat totalW = sectionsW + (sections > 0 ? (sections - 1) * gap : 0) + 4;
+  BOOL anySection = sections > 0;
   if (showTempFans) {
     if (anySection)
       totalW += gap;
@@ -1489,9 +1605,8 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
     x += sectionW + gap;
   }
   if (g_config.show_ane) {
-    drawHBar(@"A", ane, aneColor(), x, barY, barW, barH, g_config.show_percent,
-             NULL, 0, kNoBarBase);
-    x += sectionW + gap;
+    drawAneIndicator(x, h, fontSize, aneOn);
+    x += aneSectionW + gap;
   }
   if (g_config.show_memory) {
     drawHBar(@"M", memPct, memColor(), x, barY, barW, barH,
@@ -1506,6 +1621,14 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
                                      (h - ts.height) / 2.0 - 1)
           withAttributes:tempAttrs];
     CGFloat fx = x + tempW + fanGap;
+    if (fanIconW > 0) {
+      drawStatusSymbol(@"fanblades.fill",
+                       NSMakeRect(fx, (h - fanIconSide) / 2.0, fanIconSide,
+                                  fanIconSide),
+                       fanIconSide - 1, fansRunning ? g_fanAngle : 0,
+                       NSCompositingOperationSourceOver);
+      fx += fanIconW;
+    }
     for (int i = 0; i < shownFans; i++) {
       NSString *fs = fanSpeedText(fanRpm[i]);
       NSSize fsz = [fs sizeWithAttributes:fanAttrs];
@@ -1528,6 +1651,11 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, double ane,
     // Vertically center the text
     NSSize textSize = [wattStr sizeWithAttributes:wattAttrs];
     CGFloat ty = (h - textSize.height) / 2.0 - 1; // -1 optical adjustment
+    if (powerIconW > 0)
+      drawStatusSymbol(@"bolt.fill",
+                       NSMakeRect(x + 2, (h - powerIconH) / 2.0, powerIconW - 1,
+                                  powerIconH),
+                       powerFontSize - 2, 0, NSCompositingOperationSourceOver);
     [wattStr drawAtPoint:NSMakePoint(x + textW - textSize.width, ty)
           withAttributes:wattAttrs];
   }
@@ -1574,9 +1702,10 @@ typedef enum {
   ChartUnitThroughput,
   ChartUnitWatts,
   ChartUnitFrequency,
-  ChartUnitBandwidth
+  ChartUnitBandwidth,
+  ChartUnitRPM
 } chart_unit_t;
-enum { ChartUnitCount = ChartUnitBandwidth + 1 };
+enum { ChartUnitCount = ChartUnitRPM + 1 };
 typedef struct {
   double min;
   double max;
@@ -1592,9 +1721,13 @@ static const chart_scale_t kChartPercent = {
     0, 100, 0, ChartUnitPercent, 0, 0, 0, ChartUnitPercent, NO};
 static const chart_scale_t kChartThroughput = {
     0, 0, 1024, ChartUnitThroughput, 0, 0, 0, ChartUnitPercent, NO};
-// Power against its own automatic scale, temperature against a fixed one.
-static const chart_scale_t kChartWattsCelsius = {
-    0, 0, 5, ChartUnitWatts, 20, 110, 0, ChartUnitCelsius, NO};
+// Power against its own automatic scale.
+static const chart_scale_t kChartWatts = {
+    0, 0, 5, ChartUnitWatts, 0, 0, 0, ChartUnitPercent, NO};
+// Temperature against a fixed scale, fan speed against an automatic one:
+// what the fans top out at differs from one machine to the next.
+static const chart_scale_t kChartCelsiusRPM = {
+    20, 110, 0, ChartUnitCelsius, 0, 0, 2000, ChartUnitRPM, NO};
 // Memory in use in percent, memory bandwidth in GB/s against an automatic
 // scale: what it peaks at depends on the chip, from a few GB/s to hundreds.
 static const chart_scale_t kChartPercentBandwidth = {
@@ -1633,6 +1766,8 @@ static NSString *chartAxisLabel(double value, chart_unit_t unit) {
     return [NSString
         stringWithFormat:(value > 0 && value < 10) ? @"%.1f GB/s" : @"%.0f GB/s",
                          value];
+  case ChartUnitRPM:
+    return [NSString stringWithFormat:@"%.0f RPM", value];
   }
   return @"";
 }
@@ -1652,6 +1787,8 @@ static NSString *chartWidestLabel(chart_unit_t unit) {
     return @"999 MHz";
   case ChartUnitBandwidth:
     return @"999 GB/s";
+  case ChartUnitRPM:
+    return @"9999 RPM";
   }
   return @"";
 }
@@ -1672,7 +1809,7 @@ static CGFloat chartAxisWidth(NSDictionary *attrs) {
   // The pairs of scales that share an axis.
   chart_unit_t pairs[3][2] = {{ChartUnitPercent, ChartUnitFrequency},
                               {ChartUnitPercent, ChartUnitBandwidth},
-                              {ChartUnitWatts, ChartUnitCelsius}};
+                              {ChartUnitCelsius, ChartUnitRPM}};
   for (int i = 0; i < 3; i++)
     width = MAX(width,
                 chartAltColumnX(attrs, pairs[i][0]) +
@@ -1941,6 +2078,181 @@ static NSBezierPath *historyLinePath(const history_line_t *line,
   return path;
 }
 
+// What a graph draws besides its one or two lines.
+// A band marks the stretches of time during which an on/off series was on,
+// as a tint over the full height of the plot. A stack is a set of series
+// drawn as areas one on top of another under the primary line, which is
+// then their total or more.
+@interface MactopChartExtras : NSObject
+@property(nonatomic) int bandSeries;
+@property(strong, nonatomic) NSColor *bandColor;
+@property(strong, nonatomic) NSString *bandLegend;
+@property(strong, nonatomic) NSArray<NSNumber *> *stackSeries;
+@property(strong, nonatomic) NSArray<NSColor *> *stackColors;
+@property(strong, nonatomic) NSArray<NSString *> *stackLegends;
+@end
+@implementation MactopChartExtras
+- (instancetype)init {
+  self = [super init];
+  if (self)
+    _bandSeries = kNoSeries;
+  return self;
+}
+@end
+
+// The moment drawn `offset` pixels left of the plot's right edge; the
+// inverse of historyAxisOffset.
+static double historyAxisTime(history_axis_t axis, CGFloat offset) {
+  if (axis.detail <= 0)
+    return axis.end - offset * axis.window / axis.width;
+  if (offset <= axis.detailWidth)
+    return axis.end - offset * axis.detail / axis.detailWidth;
+  return axis.end - axis.detail -
+         (offset - axis.detailWidth) * (axis.window - axis.detail) /
+             (axis.width - axis.detailWidth);
+}
+
+// Colour of layer `index` of `count` extra layers. With system colours there
+// is one colour to work with, so the layers differ in strength instead.
+static NSColor *chartLayerColor(NSColor *configured, NSUInteger index,
+                                NSUInteger count, CGFloat alpha) {
+  if (!useSystemColors())
+    return [configured colorWithAlphaComponent:alpha];
+  CGFloat step = count > 1 ? (CGFloat)index / (CGFloat)(count - 1) : 0;
+  return [[NSColor labelColor] colorWithAlphaComponent:0.5 - 0.36 * step];
+}
+
+// Tints the stretches of the plot during which `series` was on. A sample
+// stands for the interval that ended at it.
+static void drawHistoryBand(int series, history_axis_t axis, NSRect chart,
+                            NSColor *color) {
+  double from = axis.end - axis.window;
+  double runStart = 0;
+  BOOL inRun = NO;
+  [color set];
+  for (int i = 0; i <= g_historyCount; i++) {
+    BOOL on = NO;
+    double t = 0, prevT = 0;
+    if (i < g_historyCount) {
+      int slot = historySlot(i);
+      t = g_historyTime[slot];
+      prevT = i > 0 ? g_historyTime[historySlot(i - 1)] : t;
+      on = g_history[series][slot] > 0;
+    }
+    if (on && !inRun) {
+      inRun = YES;
+      runStart = prevT;
+    }
+    if (!on && inRun) {
+      inRun = NO;
+      // The run ended at the last sample that was on: the one before this.
+      double runEnd = g_historyTime[historySlot(i - 1)];
+      double a = MAX(runStart, from), b = MIN(runEnd, axis.end);
+      if (b <= a)
+        continue;
+      CGFloat x0 = NSMaxX(chart) - historyAxisOffset(axis, a);
+      CGFloat x1 = NSMaxX(chart) - historyAxisOffset(axis, b);
+      // Never narrower than a pixel, so a short burst on a long window
+      // still shows.
+      if (x1 - x0 < 1)
+        x0 = x1 - 1;
+      NSRectFillUsingOperation(
+          NSMakeRect(x0, NSMinY(chart), x1 - x0, chart.size.height),
+          NSCompositingOperationSourceOver);
+    }
+  }
+}
+
+// Draws `series` as areas stacked bottom-up. The plot is cut into columns
+// two pixels wide and each takes the mean of the samples that fall in it:
+// stacked areas need all their series at the same moments, which thinning
+// each series on its own does not give. A column without a sample - there
+// are more columns than samples on a short window - takes the values
+// interpolated at its centre.
+static void drawHistoryStack(NSArray<NSNumber *> *series,
+                             NSArray<NSColor *> *colors, history_axis_t axis,
+                             NSRect chart, double minVal, double maxVal) {
+  enum { kMaxLayers = 4, kMaxColumns = 1024 };
+  static double sum[kMaxLayers][kMaxColumns];
+  static int filled[kMaxColumns];
+  const CGFloat columnW = 2;
+  int layers = (int)MIN((NSUInteger)kMaxLayers, series.count);
+  int columns = (int)MIN((CGFloat)kMaxColumns, ceil(chart.size.width / columnW));
+  if (layers == 0 || columns < 2 || g_historyCount == 0)
+    return;
+  memset(sum, 0, sizeof(sum));
+  memset(filled, 0, sizeof(filled));
+  int ids[kMaxLayers];
+  for (int l = 0; l < layers; l++)
+    ids[l] = series[l].intValue;
+
+  double from = axis.end - axis.window;
+  for (int i = 0; i < g_historyCount; i++) {
+    int slot = historySlot(i);
+    double t = g_historyTime[slot];
+    if (t <= from || t > axis.end)
+      continue;
+    int column = columns - 1 - (int)floor(historyAxisOffset(axis, t) / columnW);
+    if (column < 0 || column >= columns)
+      continue;
+    filled[column]++;
+    for (int l = 0; l < layers; l++)
+      sum[l][column] += g_history[ids[l]][slot];
+  }
+  // Nothing is drawn left of the oldest sample.
+  double oldest = g_historyTime[historySlot(0)];
+  int firstColumn = columns;
+  for (int c = 0; c < columns; c++) {
+    double centre = historyAxisTime(axis, (columns - 1 - c + 0.5) * columnW);
+    if (filled[c] > 0) {
+      for (int l = 0; l < layers; l++)
+        sum[l][c] /= filled[c];
+    } else if (centre >= oldest) {
+      for (int l = 0; l < layers; l++)
+        sum[l][c] = historyValueAt(ids[l], centre);
+      filled[c] = 1;
+    }
+    if (filled[c] > 0 && c < firstColumn)
+      firstColumn = c;
+  }
+  if (firstColumn >= columns - 1)
+    return;
+  // Running totals: layer l spans from the sum of the layers under it to
+  // that sum plus itself. Each is drawn as a band of its own rather than as
+  // an area down to the baseline, so the layers do not overlap and their
+  // colours do not mix.
+  for (int c = firstColumn; c < columns; c++) {
+    for (int l = 1; l < layers; l++)
+      sum[l][c] += sum[l - 1][c];
+  }
+  CGFloat (^columnX)(int) = ^CGFloat(int c) {
+    // The last column ends at the right edge of the plot.
+    return c == columns - 1 ? NSMaxX(chart)
+                            : NSMaxX(chart) - (columns - 1 - c + 0.5) * columnW;
+  };
+  CGFloat (^valueY)(double) = ^CGFloat(double value) {
+    return NSMinY(chart) +
+           chartFraction(value, minVal, maxVal) * chart.size.height;
+  };
+  for (int l = 0; l < layers; l++) {
+    NSBezierPath *band = [NSBezierPath bezierPath];
+    for (int c = firstColumn; c < columns; c++) {
+      NSPoint top = NSMakePoint(columnX(c), valueY(sum[l][c]));
+      if (c == firstColumn)
+        [band moveToPoint:top];
+      else
+        [band lineToPoint:top];
+    }
+    for (int c = columns - 1; c >= firstColumn; c--)
+      [band lineToPoint:NSMakePoint(columnX(c),
+                                    l > 0 ? valueY(sum[l - 1][c])
+                                          : NSMinY(chart))];
+    [band closePath];
+    [chartLayerColor(colors[l], l, layers, 0.7) set];
+    [band fill];
+  }
+}
+
 // Top of an automatic scale on its way from `shown` to `target`.
 static double chartEasedMax(double shown, double target) {
   if (shown <= 0 || fabs(target - shown) < target * 0.005)
@@ -1957,7 +2269,7 @@ static double chartEasedMax(double shown, double target) {
 static void drawHistory(MactopChartView *view, NSSize size, int primary,
                         int secondary, NSColor *seriesColor, NSString *label,
                         NSString *legend, NSString *secondaryLegend,
-                        chart_scale_t scale) {
+                        chart_scale_t scale, MactopChartExtras *extras) {
   CGFloat w = size.width, h = size.height;
   BOOL systemColors = useSystemColors();
   NSColor *color = systemColors ? [NSColor labelColor] : seriesColor;
@@ -2041,15 +2353,25 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
 
   [NSGraphicsContext saveGraphicsState];
   NSRectClip(NSMakeRect(NSMinX(chart), 0, chart.size.width + 1, h));
+  BOOL stacked = extras.stackSeries.count > 0;
+  if (extras && extras.bandSeries != kNoSeries)
+    drawHistoryBand(extras.bandSeries, axis, chart,
+                    chartLayerColor(extras.bandColor, 1, 2, 0.28));
+  if (stacked)
+    drawHistoryStack(extras.stackSeries, extras.stackColors, axis, chart,
+                     minVal, maxVal);
   if (line.elementCount > 1) {
-    NSBezierPath *area = [line copy];
-    [area lineToPoint:NSMakePoint(NSMaxX(chart), NSMinY(chart))];
-    [area lineToPoint:NSMakePoint(firstX, NSMinY(chart))];
-    [area closePath];
-    NSGradient *gradient = [[NSGradient alloc]
-        initWithStartingColor:[color colorWithAlphaComponent:0.5]
-                  endingColor:[color colorWithAlphaComponent:0.1]];
-    [gradient drawInBezierPath:area angle:90];
+    // The stack already fills the plot under the line.
+    if (!stacked) {
+      NSBezierPath *area = [line copy];
+      [area lineToPoint:NSMakePoint(NSMaxX(chart), NSMinY(chart))];
+      [area lineToPoint:NSMakePoint(firstX, NSMinY(chart))];
+      [area closePath];
+      NSGradient *gradient = [[NSGradient alloc]
+          initWithStartingColor:[color colorWithAlphaComponent:0.5]
+                    endingColor:[color colorWithAlphaComponent:0.1]];
+      [gradient drawInBezierPath:area angle:90];
+    }
     [line setLineWidth:1.5];
     [line setLineJoinStyle:NSLineJoinStyleRound];
     [color set];
@@ -2109,54 +2431,90 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
   [label drawAtPoint:NSMakePoint(padL + 2, h - padT + 2)
       withAttributes:labelAttrs];
 
-  // Legend for a two-series graph, right-aligned on the title row: a sample
-  // of each line followed by its name.
-  if (!scale.bare && secondary != kNoSeries && legend.length > 0 &&
-      secondaryLegend.length > 0) {
-    NSFont *legendFont = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
-    NSDictionary *firstAttrs = @{
-      NSFontAttributeName : legendFont,
-      NSForegroundColorAttributeName : menuBarLabelColor()
-    };
-    NSDictionary *secondAttrs = @{
-      NSFontAttributeName : legendFont,
-      NSForegroundColorAttributeName : labelDimColor()
-    };
-    CGFloat sampleW = 14, sampleGap = 4, entryGap = 12;
-    // A narrow graph may have no room for it beside the title.
-    CGFloat legendW = [legend sizeWithAttributes:firstAttrs].width +
-                      [secondaryLegend sizeWithAttributes:secondAttrs].width +
-                      2 * (sampleW + sampleGap) + entryGap;
-    if (legendW > w - 4 - (padL + 2 + [label sizeWithAttributes:labelAttrs].width + 10))
-      return;
-    CGFloat rowY = h - padT + 4;
-    CGFloat lineY = rowY + 7;
-    CGFloat x = w - 4;
+  // Legend, right-aligned on the title row: a sample of each line followed
+  // by its name, then a swatch and a name for the band and for every layer
+  // of the stack.
+  if (scale.bare)
+    return;
+  NSFont *legendFont = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+  NSDictionary *firstAttrs = @{
+    NSFontAttributeName : legendFont,
+    NSForegroundColorAttributeName : menuBarLabelColor()
+  };
+  NSDictionary *restAttrs = @{
+    NSFontAttributeName : legendFont,
+    NSForegroundColorAttributeName : labelDimColor()
+  };
+  // Entries left to right: name, kind (0 solid line, 1 dashed line,
+  // 2 swatch) and colour.
+  NSMutableArray<NSArray *> *entries = [NSMutableArray array];
+  BOOL twoLines = secondary != kNoSeries && legend.length > 0 &&
+                  secondaryLegend.length > 0;
+  NSUInteger extraCount =
+      extras ? extras.stackLegends.count +
+                   (extras.bandLegend.length > 0 ? 1 : 0)
+             : 0;
+  if (legend.length > 0 && (twoLines || extraCount > 0))
+    [entries addObject:@[ legend, @0, color ]];
+  if (twoLines)
+    [entries addObject:@[
+      secondaryLegend, @1, [color colorWithAlphaComponent:0.6]
+    ]];
+  for (NSUInteger i = 0; extras && i < extras.stackLegends.count; i++)
+    [entries addObject:@[
+      extras.stackLegends[i], @2,
+      chartLayerColor(extras.stackColors[i], i, extras.stackLegends.count, 0.7)
+    ]];
+  if (extras.bandLegend.length > 0)
+    [entries addObject:@[
+      extras.bandLegend, @2, chartLayerColor(extras.bandColor, 1, 2, 0.28)
+    ]];
+  if (entries.count == 0)
+    return;
 
-    NSSize s2 = [secondaryLegend sizeWithAttributes:secondAttrs];
-    x -= s2.width;
-    [secondaryLegend drawAtPoint:NSMakePoint(x, rowY) withAttributes:secondAttrs];
-    x -= sampleGap + sampleW;
-    NSBezierPath *dashed = [NSBezierPath bezierPath];
-    [dashed moveToPoint:NSMakePoint(x, lineY)];
-    [dashed lineToPoint:NSMakePoint(x + sampleW, lineY)];
-    [dashed setLineWidth:1.2];
-    CGFloat sampleDash[2] = {3, 2};
-    [dashed setLineDash:sampleDash count:2 phase:0];
-    [[color colorWithAlphaComponent:0.6] set];
-    [dashed stroke];
-
+  CGFloat sampleW = 14, swatchW = 9, sampleGap = 4, entryGap = 12;
+  CGFloat legendW = entryGap * (entries.count - 1);
+  for (NSUInteger i = 0; i < entries.count; i++) {
+    NSArray *entry = entries[i];
+    legendW += [entry[0] sizeWithAttributes:i == 0 ? firstAttrs : restAttrs]
+                   .width +
+               sampleGap + ([entry[1] intValue] == 2 ? swatchW : sampleW);
+  }
+  // A narrow graph may have no room for it beside the title.
+  if (legendW >
+      w - 4 - (padL + 2 + [label sizeWithAttributes:labelAttrs].width + 10))
+    return;
+  CGFloat rowY = h - padT + 4;
+  CGFloat lineY = rowY + 7;
+  CGFloat x = w - 4;
+  for (NSInteger i = (NSInteger)entries.count - 1; i >= 0; i--) {
+    NSArray *entry = entries[i];
+    NSDictionary *attrs = i == 0 ? firstAttrs : restAttrs;
+    NSString *name = entry[0];
+    int kind = [entry[1] intValue];
+    x -= [name sizeWithAttributes:attrs].width;
+    [name drawAtPoint:NSMakePoint(x, rowY) withAttributes:attrs];
+    [(NSColor *)entry[2] set];
+    if (kind == 2) {
+      x -= sampleGap + swatchW;
+      [[NSBezierPath
+          bezierPathWithRoundedRect:NSMakeRect(x, lineY - swatchW / 2.0,
+                                               swatchW, swatchW)
+                            xRadius:2
+                            yRadius:2] fill];
+    } else {
+      x -= sampleGap + sampleW;
+      NSBezierPath *sample = [NSBezierPath bezierPath];
+      [sample moveToPoint:NSMakePoint(x, lineY)];
+      [sample lineToPoint:NSMakePoint(x + sampleW, lineY)];
+      [sample setLineWidth:kind == 1 ? 1.2 : 1.5];
+      if (kind == 1) {
+        CGFloat sampleDash[2] = {3, 2};
+        [sample setLineDash:sampleDash count:2 phase:0];
+      }
+      [sample stroke];
+    }
     x -= entryGap;
-    NSSize s1 = [legend sizeWithAttributes:firstAttrs];
-    x -= s1.width;
-    [legend drawAtPoint:NSMakePoint(x, rowY) withAttributes:firstAttrs];
-    x -= sampleGap + sampleW;
-    NSBezierPath *solid = [NSBezierPath bezierPath];
-    [solid moveToPoint:NSMakePoint(x, lineY)];
-    [solid lineToPoint:NSMakePoint(x + sampleW, lineY)];
-    [solid setLineWidth:1.5];
-    [color set];
-    [solid stroke];
   }
 }
 
@@ -2194,7 +2552,7 @@ static void drawClusterHistory(MactopChartView *view, NSSize size, int cluster,
                                    chartTitle(titleKey)
                                        .localizedUppercaseString],
               chartTitle(effective ? @"Menu_Effective" : @"Menu_Usage"),
-              chartTitle(@"Menu_Frequency"), scale);
+              chartTitle(@"Menu_Frequency"), scale, nil);
 }
 
 // The arrows tie the rows to the two readouts of the network graph.
@@ -2707,7 +3065,6 @@ static void buildMenu(void) {
     g_delegate.cpuTempItem = makeMetricItem(localize(@"Menu_Temp"), dash);
 
     MactopRow *aneHeader = makeHeaderItem(localize(@"Overlay_ANE"));
-    g_delegate.aneUsageItem = makeMetricItem(localize(@"Menu_Usage"), dash);
     g_delegate.aneWattsItem = makeMetricItem(localize(@"Menu_Power"), dash);
 
     MactopRow *gpuHeader = makeHeaderItem(localize(@"Menu_GPU"));
@@ -2775,31 +3132,35 @@ static void buildMenu(void) {
         makeChartItem(^(MactopChartView *view, NSSize size) {
           BOOL effective = g_config.show_effective != 0;
           BOOL clock = g_gpuFreqMaxMHz > 0;
+          // The Neural Engine is either working or not, which does not
+          // make a graph of its own: the stretches it was working are
+          // tinted on this one.
+          MactopChartExtras *extras = [[MactopChartExtras alloc] init];
+          extras.bandSeries = SeriesANE;
+          extras.bandColor = aneColor();
+          extras.bandLegend = chartTitle(@"Overlay_ANE");
           drawHistory(view, size, effective ? SeriesGPU : SeriesGPUPlain,
                       clock ? SeriesGPUFreq : kNoSeries, gpuColor(),
                       localize(@"Menu_GPU"),
                       chartTitle(effective ? @"Menu_Effective" : @"Menu_Usage"),
                       chartTitle(@"Menu_Frequency"),
                       clock ? chartPercentWithClock(g_gpuFreqMaxMHz)
-                            : kChartPercent);
-        });
-    g_delegate.aneSparkItem =
-        makeChartItem(^(MactopChartView *view, NSSize size) {
-          drawHistory(view, size, SeriesANE, kNoSeries, aneColor(),
-                      localize(@"Overlay_ANE"), nil, nil, kChartPercent);
+                            : kChartPercent,
+                      extras);
         });
     g_delegate.memSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
           drawHistory(view, size, SeriesMem, SeriesMemBW, memColor(),
                       chartTitle(@"Menu_RAM"), chartTitle(@"Menu_Usage"),
-                      chartTitle(@"Menu_DRAMBW"), kChartPercentBandwidth);
+                      chartTitle(@"Menu_DRAMBW"), kChartPercentBandwidth,
+                      nil);
         });
     g_delegate.diskSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
           drawHistory(view, size, SeriesDiskRead, SeriesDiskWrite,
                       [NSColor systemYellowColor], chartTitle(@"Menu_DISK"),
                       chartTitle(@"Menu_Read"), chartTitle(@"Menu_Write"),
-                      kChartThroughput);
+                      kChartThroughput, nil);
         });
     g_delegate.netSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
@@ -2809,18 +3170,36 @@ static void buildMenu(void) {
                                                  chartTitle(@"Menu_Download")],
                       [NSString stringWithFormat:@"↑ %@",
                                                  chartTitle(@"Menu_Upload")],
-                      kChartThroughput);
+                      kChartThroughput, nil);
         });
     g_delegate.powerSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
-          NSString *title = [NSString
-              stringWithFormat:@"%@ / %@", chartTitle(@"Menu_POWER"),
-                               chartTitle(@"Menu_Thermal")
-                                   .localizedUppercaseString];
-          drawHistory(view, size, SeriesPowerTotal, SeriesCPUTemp,
-                      [NSColor systemTealColor], title,
-                      chartTitle(@"Menu_Power"), chartTitle(@"Menu_Temp"),
-                      kChartWattsCelsius);
+          // Total power is the line; what the CPU, the GPU, the Neural
+          // Engine and the memory take of it is stacked under it, and the
+          // rest of the machine is the gap between the stack and the line.
+          MactopChartExtras *extras = [[MactopChartExtras alloc] init];
+          extras.stackSeries = @[
+            @(SeriesPowerCPU), @(SeriesPowerGPU), @(SeriesPowerANE),
+            @(SeriesPowerDRAM)
+          ];
+          extras.stackColors =
+              @[ cpuColor(), gpuColor(), aneColor(), memColor() ];
+          extras.stackLegends = @[
+            chartTitle(@"Menu_CPU"), chartTitle(@"Menu_GPU"),
+            chartTitle(@"Overlay_ANE"), chartTitle(@"Menu_RAM")
+          ];
+          drawHistory(view, size, SeriesPowerTotal, kNoSeries,
+                      [NSColor systemTealColor], chartTitle(@"Menu_POWER"),
+                      chartTitle(@"Menu_Total"), nil, kChartWatts, extras);
+        });
+    g_delegate.thermalSparkItem =
+        makeChartItem(^(MactopChartView *view, NSSize size) {
+          drawHistory(view, size, SeriesCPUTemp, SeriesFanRPM,
+                      [NSColor systemOrangeColor],
+                      chartTitle(@"Menu_Thermal").localizedUppercaseString,
+                      chartTitle(@"Menu_Temp"),
+                      chartTitle(@"Menu_FANS").localizedCapitalizedString,
+                      kChartCelsiusRPM, nil);
         });
 
     g_panelColumns = @[
@@ -2831,7 +3210,7 @@ static void buildMenu(void) {
           g_delegate.cpuSClusterItem, g_delegate.cpuWattsItem,
           g_delegate.cpuTempItem
         ],
-        @[ aneHeader, g_delegate.aneUsageItem, g_delegate.aneWattsItem ],
+        @[ aneHeader, g_delegate.aneWattsItem ],
         @[
           g_delegate.fanHeaderItem, g_delegate.fan0Item, g_delegate.fan1Item,
           g_delegate.fan2Item, g_delegate.fan3Item
@@ -2863,8 +3242,8 @@ static void buildMenu(void) {
       ]
     ];
     g_panelSparks = @[
-      g_delegate.gpuSparkItem, g_delegate.aneSparkItem,
-      g_delegate.memSparkItem, g_delegate.powerSparkItem,
+      g_delegate.gpuSparkItem, g_delegate.memSparkItem,
+      g_delegate.powerSparkItem, g_delegate.thermalSparkItem,
       g_delegate.diskSparkItem, g_delegate.netSparkItem
     ];
     g_panelCpuSparks = @[
@@ -3018,6 +3397,84 @@ void cleanupMenuBar(void) {
   }
 }
 
+// ---- Status item rendering ----
+// The latest sample is kept so the status item can be redrawn between
+// samples: the fan symbol turns several times a second, the numbers change
+// once.
+static menubar_metrics_t g_statusMetrics;
+static BOOL g_haveStatusMetrics = NO;
+
+// The engine counts as working when it draws power or holds a raised
+// performance floor; either alone can lag the other by a sample.
+static BOOL aneIsOn(const menubar_metrics_t *m) {
+  return m->ane_percent > 0 || m->ane_watts >= 0.01;
+}
+
+static int fastestFanRpm(const menubar_metrics_t *m, int limit) {
+  int fastest = 0;
+  for (int i = 0; i < m->fan_count && i < limit && i < 4; i++)
+    fastest = MAX(fastest, m->fan_rpm[i]);
+  return fastest;
+}
+
+static void renderStatusImage(void) {
+  if (!g_haveStatusMetrics || !g_delegate.statusItem)
+    return;
+  const menubar_metrics_t *m = &g_statusMetrics;
+  // What the bars and percentages show for CPU and GPU: plain usage, or
+  // usage scaled by current/top frequency when the option is on.
+  BOOL effective = g_config.show_effective != 0;
+  double memPct = 0;
+  if (m->mem_total_bytes > 0)
+    memPct = (double)m->mem_used_bytes / (double)m->mem_total_bytes * 100.0;
+  g_delegate.statusItem.button.image = drawStatusBarImage(
+      effective ? m->cpu_effective_percent : m->cpu_percent,
+      effective ? m->gpu_effective_percent : m->gpu_percent, aneIsOn(m),
+      memPct, m->total_watts,
+      effective ? m->core_effective_percent : m->core_percent, m->core_count,
+      m->cpu_temp, m->fan_rpm, m->fan_count, effective ? m->cpu_percent : -1,
+      effective ? m->gpu_percent : -1, effective ? m->core_percent : NULL);
+}
+
+// The fan symbol turns while a fan shown in the status item is running,
+// faster the faster it runs. Eight frames a second is enough for the turn to
+// read as motion; nothing is redrawn while the fans are stopped, while the
+// temperature block is off, or while the menu bar is not on screen.
+static const NSTimeInterval kFanFrameInterval = 1.0 / 8.0;
+static NSTimer *g_fanTimer = nil;
+
+static void updateFanAnimation(void) {
+  BOOL wanted = g_config.show_temp_fans != 0 && g_haveStatusMetrics &&
+                fastestFanRpm(&g_statusMetrics, 2) > 0;
+  if (!wanted) {
+    [g_fanTimer invalidate];
+    g_fanTimer = nil;
+    return;
+  }
+  if (g_fanTimer)
+    return;
+  g_fanTimer = [NSTimer
+      timerWithTimeInterval:kFanFrameInterval
+                    repeats:YES
+                      block:^(NSTimer *timer) {
+                        int rpm = fastestFanRpm(&g_statusMetrics, 2);
+                        NSWindow *window =
+                            g_delegate.statusItem.button.window;
+                        if (rpm <= 0 ||
+                            (window && !(window.occlusionState &
+                                         NSWindowOcclusionStateVisible)))
+                          return;
+                        // 8 to 36 degrees a frame, about a fifth of a turn
+                        // to a full turn a second.
+                        CGFloat step =
+                            MAX(8.0, MIN(36.0, rpm / 6000.0 * 36.0));
+                        g_fanAngle = fmod(g_fanAngle - step, 360.0);
+                        renderStatusImage();
+                      }];
+  g_fanTimer.tolerance = kFanFrameInterval / 4;
+  [[NSRunLoop mainRunLoop] addTimer:g_fanTimer forMode:NSRunLoopCommonModes];
+}
+
 @implementation MactopMenuBarDelegate
 - (void)quitApp:(id)sender {
   [NSApp terminate:nil];
@@ -3060,15 +3517,9 @@ void cleanupMenuBar(void) {
 - (void)doUpdate:(menubar_metrics_t *)mptr {
   @autoreleasepool {
     menubar_metrics_t metrics = *mptr;
-    // What the bars, percentages and history show for CPU and GPU: plain
-    // usage, or usage scaled by current/top frequency when the option is on.
-    // The history keeps both, so switching the option redraws the whole
-    // graph in the other figure instead of leaving it half one, half the
-    // other.
-    double cpuShown = g_config.show_effective ? metrics.cpu_effective_percent
-                                              : metrics.cpu_percent;
-    double gpuShown = g_config.show_effective ? metrics.gpu_effective_percent
-                                              : metrics.gpu_percent;
+    // The history keeps both plain and effective usage for CPU and GPU, so
+    // switching the option redraws the whole graph in the other figure
+    // instead of leaving it half one, half the other.
     double memPct = 0;
     if (metrics.mem_total_bytes > 0) {
       memPct = (double)metrics.mem_used_bytes /
@@ -3098,7 +3549,8 @@ void cleanupMenuBar(void) {
     sample[SeriesGPUPlain] = metrics.gpu_percent;
     sample[SeriesGPUFreq] = metrics.gpu_freq_mhz;
     g_gpuFreqMaxMHz = metrics.gpu_freq_max_mhz;
-    sample[SeriesANE] = metrics.ane_percent;
+    BOOL aneOn = aneIsOn(&metrics);
+    sample[SeriesANE] = aneOn ? 1 : 0;
     sample[SeriesMem] = memPct;
     sample[SeriesMemBW] = metrics.dram_bw_combined_gbs;
     sample[SeriesNetIn] = metrics.net_in_bytes_per_sec;
@@ -3106,24 +3558,21 @@ void cleanupMenuBar(void) {
     sample[SeriesDiskRead] = metrics.disk_read_kb_per_sec * 1024.0;
     sample[SeriesDiskWrite] = metrics.disk_write_kb_per_sec * 1024.0;
     sample[SeriesPowerTotal] = metrics.total_watts;
+    sample[SeriesPowerCPU] = metrics.cpu_watts;
+    sample[SeriesPowerGPU] = metrics.gpu_watts;
+    sample[SeriesPowerANE] = metrics.ane_watts;
+    sample[SeriesPowerDRAM] = metrics.dram_watts;
     sample[SeriesCPUTemp] = metrics.cpu_temp;
+    sample[SeriesFanRPM] = fastestFanRpm(&metrics, 4);
     historyPush(sample);
 
     g_coreClusters[0] = metrics.e_core_count;
     g_coreClusters[1] = metrics.p_core_count;
     g_coreClusters[2] = metrics.s_core_count;
-    self.statusItem.button.image =
-        drawStatusBarImage(cpuShown, gpuShown, metrics.ane_percent, memPct,
-                           metrics.total_watts,
-                           g_config.show_effective
-                               ? metrics.core_effective_percent
-                               : metrics.core_percent,
-                           metrics.core_count, metrics.cpu_temp,
-                           metrics.fan_rpm, metrics.fan_count,
-                           g_config.show_effective ? metrics.cpu_percent : -1,
-                           g_config.show_effective ? metrics.gpu_percent : -1,
-                           g_config.show_effective ? metrics.core_percent
-                                                   : NULL);
+    g_statusMetrics = metrics;
+    g_haveStatusMetrics = YES;
+    renderStatusImage();
+    updateFanAnimation();
 
     // Clear title as it is now drawn in image
     self.statusItem.button.title = @"";
@@ -3187,10 +3636,6 @@ void cleanupMenuBar(void) {
     [v setTwoToneLabel:localize(@"Menu_Temp")
                  value:[NSString stringWithFormat:@"%.1f°C", metrics.cpu_temp]];
 
-    v = (MactopMetricView *)self.aneUsageItem.view;
-    [v setTwoToneLabel:localize(@"Menu_Usage")
-                 value:[NSString
-                           stringWithFormat:@"%.1f%%", metrics.ane_percent]];
     v = (MactopMetricView *)self.aneWattsItem.view;
     [v setTwoToneLabel:localize(@"Menu_Power")
                  value:[NSString
