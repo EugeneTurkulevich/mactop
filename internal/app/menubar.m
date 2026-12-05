@@ -2589,10 +2589,10 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
     NSFontAttributeName : legendFont,
     NSForegroundColorAttributeName : menuBarLabelColor()
   };
-  NSDictionary *restAttrs = @{
-    NSFontAttributeName : legendFont,
-    NSForegroundColorAttributeName : labelDimColor()
-  };
+  // Every name at full strength: dimmed, the later ones were hard to read
+  // over the panel's translucent background. The marks beside them keep
+  // their own colours, which is what tells the entries apart.
+  NSDictionary *restAttrs = firstAttrs;
   // Entries left to right: name, kind (0 solid line, 1 dashed line,
   // 2 swatch) and colour.
   NSMutableArray<NSArray *> *entries = [NSMutableArray array];
