@@ -1759,10 +1759,10 @@ static void historyLineAdd(history_line_t *line, double t, double v) {
   line->count++;
 }
 
-// Mean of a series over (from, to]; its value at `to` when no sample falls
+// Peak of a series over (from, to]; its value at `to` when no sample falls
 // in that span.
-static double historyMean(int series, double from, double to) {
-  double sum = 0;
+static double historyPeak(int series, double from, double to) {
+  double peak = 0;
   int n = 0;
   for (int i = g_historyCount - 1; i >= 0; i--) {
     int slot = historySlot(i);
@@ -1770,10 +1770,12 @@ static double historyMean(int series, double from, double to) {
       continue;
     if (g_historyTime[slot] <= from)
       break;
-    sum += g_history[series][slot];
+    double v = g_history[series][slot];
+    if (n == 0 || v > peak)
+      peak = v;
     n++;
   }
-  return n > 0 ? sum / n : historyValueAt(series, to);
+  return n > 0 ? peak : historyValueAt(series, to);
 }
 
 // Width in pixels of the span of time one point of a dense graph stands for.
@@ -1822,10 +1824,12 @@ static CGFloat historyAxisOffset(history_axis_t axis, double t) {
 // wide, ending exactly at `to`. While the samples are sparse each is a
 // point, and the stretch ends at the interpolated value at `to`. Once there
 // are more samples than pixels, a long window turns every small swing into
-// a spike a pixel wide and the graph into noise, so the samples are averaged
-// over spans of time a few pixels wide and the stretch ends at the mean of
-// the last such span. The spans are aligned to absolute time, so a point
-// does not change as the graph scrolls. With `leadIn` the one sample before
+// a spike a pixel wide and the graph into noise, so the samples are reduced
+// to one point per span of time a few pixels wide. The point is the peak of
+// the span, not its mean: what one looks for on a long window is how high
+// the metric went, and a mean hides a short burst. The stretch ends at the
+// peak of the last such span. The spans are aligned to absolute time, so a
+// point does not change as the graph scrolls. With `leadIn` the one sample before
 // `from` is kept, so the line enters from the left edge instead of starting
 // in mid-air.
 static void historyLineStretch(int series, double from, double to,
@@ -1842,7 +1846,7 @@ static void historyLineStretch(int series, double from, double to,
   BOOL reduce = inside > width * 1.5;
   double bucket = (to - from) / width * kHistoryBucketPx;
   long bucketIndex = 0;
-  double bucketSum = 0;
+  double bucketPeak = 0;
   int bucketCount = 0;
 
   for (int i = 0; i < g_historyCount; i++) {
@@ -1863,24 +1867,25 @@ static void historyLineStretch(int series, double from, double to,
     if (bucketCount > 0 && index != bucketIndex) {
       double centre = (bucketIndex + 0.5) * bucket;
       historyLineAdd(line, leadIn ? centre : MAX(centre, from),
-                     bucketSum / bucketCount);
-      bucketSum = 0;
+                     bucketPeak);
       bucketCount = 0;
     }
     bucketIndex = index;
-    bucketSum += v;
+    if (bucketCount == 0 || v > bucketPeak)
+      bucketPeak = v;
     bucketCount++;
   }
-  // The span still filling gets no point of its own: its mean would jump
-  // about with every sample. The end of the stretch covers it instead.
+  // The span still filling gets no point of its own: it would sit at a
+  // centre the samples have not reached yet. The end of the stretch covers
+  // it instead.
   historyLineAdd(line, to,
-                 reduce ? historyMean(series, to - bucket, to)
+                 reduce ? historyPeak(series, to - bucket, to)
                         : historyValueAt(series, to));
 }
 
 // Points of one series along the axis: the fitted stretch, then the detailed
 // one. Each is reduced on its own, so the detailed one stays sample by
-// sample while the rest is averaged.
+// sample while the rest is reduced to its peaks.
 static void historyLine(int series, history_axis_t axis, history_line_t *line) {
   line->count = 0;
   if (g_historyCount == 0)
@@ -1960,8 +1965,8 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
   NSRect chart = NSMakeRect(padL, padB, w - padL - padR, h - padT - padB);
   double end = historyShownTime();
 
-  // The scales follow the lines as drawn, not the raw samples: a burst that
-  // averaging has flattened should not leave the scale towering over it.
+  // The scales follow the lines as drawn, so each is computed from the
+  // points of its line rather than from the raw samples.
   static history_line_t points, points2;
   history_axis_t axis = historyAxis(end, chart.size.width);
   double window = axis.window;
