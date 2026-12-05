@@ -3458,13 +3458,14 @@ static BOOL aneIsOn(const menubar_metrics_t *m) {
   return !g_aneWattsSeen && m->ane_percent > 0;
 }
 
-// A cluster's row: its clock, then usage and effective usage in the order
-// of the two rows above it. Those two are the averages over all cores, so
-// the first figures of the cluster rows add up to "Usage" and the second to
-// "Effective", each weighted by the cluster's number of cores.
-static NSString *clusterRowValue(int freqMHz, double usage, double effective) {
-  return [NSString stringWithFormat:@"%d MHz \u00B7 %.1f/%.1f%%", freqMHz,
-                                    usage, effective];
+// A cluster's row: its clock and its effective usage. The "Effective" row
+// above is the average over all cores, so it is the average of these
+// weighted by the clusters' core counts. Plain usage was shown here too, but
+// "4608 MHz \u00B7 100.0/100.0%" does not fit the column, and of the two it
+// is the effective figure that the clock beside it explains.
+static NSString *clusterRowValue(int freqMHz, double effective) {
+  return [NSString
+      stringWithFormat:@"%d MHz \u00B7 %.1f%%", freqMHz, effective];
 }
 
 // Power for a row of the panel. Below a watt it is given in milliwatts:
@@ -3793,15 +3794,13 @@ static void updateFanOverlay(void) {
       v = (MactopMetricView *)self.cpuEClusterItem.view;
       [v setTwoToneLabel:localize(@"Menu_ECluster")
                    value:clusterRowValue(metrics.ecluster_freq_mhz,
-                                         clusterActive[0],
-                                         clusterEffective[0])];
+                                       clusterEffective[0])];
     } else {
       self.cpuEClusterItem.hidden = YES;
     }
     v = (MactopMetricView *)self.cpuPClusterItem.view;
     [v setTwoToneLabel:localize(@"Menu_PCluster")
                  value:clusterRowValue(metrics.pcluster_freq_mhz,
-                                       clusterActive[1],
                                        clusterEffective[1])];
 
     // S-Cluster: only show when data is present (M5+)
@@ -3810,8 +3809,7 @@ static void updateFanOverlay(void) {
       v = (MactopMetricView *)self.cpuSClusterItem.view;
       [v setTwoToneLabel:localize(@"Menu_SCluster")
                    value:clusterRowValue(metrics.scluster_freq_mhz,
-                                         clusterActive[2],
-                                         clusterEffective[2])];
+                                       clusterEffective[2])];
     }
 
     // Temperatures: the thermal state in the section's header, the CPU and
