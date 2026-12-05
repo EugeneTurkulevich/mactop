@@ -2,6 +2,7 @@
 // menubar.m - Native macOS menu bar status item using AppKit
 
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #include <dispatch/dispatch.h>
 #import <objc/runtime.h>
 #include <stdio.h>
@@ -256,9 +257,11 @@ static NSString *fanSpeedText(int rpm) {
   return rpm > 0 ? [NSString stringWithFormat:@"%d", rpm] : @"0 RPM";
 }
 
-// How far the fan symbol of the status item is turned, in degrees. It stays
-// put while the fans are stopped and is advanced by a timer while they run.
-static CGFloat g_fanAngle = 0;
+// Where drawStatusBarImage left room for the fan symbol, in the image's
+// coordinates; empty when the status item shows no fans. The symbol is not
+// part of that image: it sits in a layer of its own over the status item,
+// so that it can turn without the status item being redrawn.
+static NSRect g_fanSymbolRect = {{0, 0}, {0, 0}};
 
 // ---- Panel geometry ----
 // The dropdown is a panel laid out in three columns of rows, a 2x2 grid of
@@ -1494,10 +1497,8 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
   NSString *tempStr = nil;
   NSDictionary *tempAttrs = nil, *fanAttrs = nil;
   CGFloat tempW = 0, fanW = 0, fanGap = 2, tempSectionW = 0;
-  // A fan symbol between the temperature and the speeds; it turns while a
-  // fan is running.
+  // Room for a fan symbol between the temperature and the speeds.
   CGFloat fanIconSide = MIN(h - 8, powerFontSize), fanIconW = 0;
-  BOOL fansRunning = NO;
   // The numbers end flush at the right edge of the block, so it needs a
   // little room of its own before whatever comes next.
   CGFloat tempPadR = 3;
@@ -1544,8 +1545,6 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
                            startingAtIndex:0] sizeWithAttributes:fanAttrs]
                  .width;
       fanW = MAX(fanW, [fanSpeedText(0) sizeWithAttributes:fanAttrs].width);
-      for (int i = 0; i < shownFans; i++)
-        fansRunning = fansRunning || fanRpm[i] > 0;
       if (statusSymbol(@"fanblades.fill", fanIconSide - 1))
         fanIconW = fanIconSide + fanGap;
       tempSectionW += fanGap + fanIconW + fanW;
@@ -1589,6 +1588,7 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
 
   NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(totalW, h)];
   [img lockFocus];
+  g_fanSymbolRect = NSZeroRect;
 
   CGFloat barY = (h - barH) / 2.0;
   CGFloat x = 2;
@@ -1622,11 +1622,8 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
           withAttributes:tempAttrs];
     CGFloat fx = x + tempW + fanGap;
     if (fanIconW > 0) {
-      drawStatusSymbol(@"fanblades.fill",
-                       NSMakeRect(fx, (h - fanIconSide) / 2.0, fanIconSide,
-                                  fanIconSide),
-                       fanIconSide - 1, fansRunning ? g_fanAngle : 0,
-                       NSCompositingOperationSourceOver);
+      g_fanSymbolRect =
+          NSMakeRect(fx, (h - fanIconSide) / 2.0, fanIconSide, fanIconSide);
       fx += fanIconW;
     }
     for (int i = 0; i < shownFans; i++) {
@@ -3437,42 +3434,131 @@ static void renderStatusImage(void) {
 }
 
 // The fan symbol turns while a fan shown in the status item is running,
-// faster the faster it runs. Eight frames a second is enough for the turn to
-// read as motion; nothing is redrawn while the fans are stopped, while the
-// temperature block is off, or while the menu bar is not on screen.
-static const NSTimeInterval kFanFrameInterval = 1.0 / 8.0;
-static NSTimer *g_fanTimer = nil;
+// faster the faster it runs. Replacing the status item's image costs about
+// 13 ms each time, most of it outside this code, so animating by redrawing
+// took an eighth of a core at eight frames a second. Instead the symbol is
+// the content of a layer laid over the room the image leaves for it, and
+// Core Animation turns that layer: the window server does the work and this
+// process does none between samples.
+static NSView *g_fanOverlay = nil;
+static CALayer *g_fanLayer = nil;
+static NSString *g_fanLayerKey = nil;
+static NSString *const kFanSpinKey = @"spin";
 
-static void updateFanAnimation(void) {
-  BOOL wanted = g_config.show_temp_fans != 0 && g_haveStatusMetrics &&
-                fastestFanRpm(&g_statusMetrics, 2) > 0;
-  if (!wanted) {
-    [g_fanTimer invalidate];
-    g_fanTimer = nil;
+// The fan symbol as layer contents. A template status item is tinted by the
+// menu bar, which a layer over it is not, so the symbol is drawn in the
+// colour the menu bar's appearance gives its text.
+static NSImage *fanSymbolImage(CGFloat side, NSStatusBarButton *button) {
+  NSImage *symbol = statusSymbol(@"fanblades.fill", side - 1);
+  if (!symbol)
+    return nil;
+  BOOL dark = NO;
+  if (@available(macOS 10.14, *)) {
+    NSAppearanceName match = [button.effectiveAppearance
+        bestMatchFromAppearancesWithNames:@[
+          NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+        ]];
+    dark = [match isEqualToString:NSAppearanceNameDarkAqua];
+  }
+  NSSize fit = statusSymbolFit(symbol, NSMakeSize(side, side));
+  NSRect dest = NSMakeRect((side - fit.width) / 2.0, (side - fit.height) / 2.0,
+                           fit.width, fit.height);
+  BOOL tint = useSystemColors();
+  return [NSImage imageWithSize:NSMakeSize(side, side)
+                        flipped:NO
+                 drawingHandler:^BOOL(NSRect rect) {
+                   [symbol drawInRect:dest];
+                   if (tint) {
+                     [(dark ? [NSColor whiteColor] : [NSColor blackColor]) set];
+                     NSRectFillUsingOperation(rect,
+                                              NSCompositingOperationSourceIn);
+                   }
+                   return YES;
+                 }];
+}
+
+// Lays the fan layer over its room in the status item and sets it turning
+// at the speed the fans call for. Called with every sample.
+static void updateFanOverlay(void) {
+  NSStatusBarButton *button = g_delegate.statusItem.button;
+  if (!button || !button.image || NSIsEmptyRect(g_fanSymbolRect) ||
+      !g_haveStatusMetrics) {
+    g_fanOverlay.hidden = YES;
     return;
   }
-  if (g_fanTimer)
+  if (!g_fanOverlay) {
+    g_fanOverlay = [[NSView alloc] initWithFrame:NSZeroRect];
+    // A layer-hosting view: the layer is set before wantsLayer, so AppKit
+    // leaves the geometry of what is in it alone.
+    g_fanOverlay.layer = [CALayer layer];
+    g_fanOverlay.wantsLayer = YES;
+    g_fanLayer = [CALayer layer];
+    g_fanLayer.anchorPoint = CGPointMake(0.5, 0.5);
+    g_fanLayer.contentsGravity = kCAGravityResizeAspect;
+    [g_fanOverlay.layer addSublayer:g_fanLayer];
+    [button addSubview:g_fanOverlay];
+  }
+  g_fanOverlay.hidden = NO;
+
+  NSRect imageRect = [button.cell imageRectForBounds:button.bounds];
+  NSRect slot = g_fanSymbolRect;
+  CGFloat y = button.isFlipped ? NSMaxY(imageRect) - NSMaxY(slot)
+                               : NSMinY(imageRect) + NSMinY(slot);
+  NSRect frame = NSMakeRect(NSMinX(imageRect) + NSMinX(slot), y,
+                            slot.size.width, slot.size.height);
+  if (!NSEqualRects(g_fanOverlay.frame, frame))
+    g_fanOverlay.frame = frame;
+
+  CGFloat scale = button.window.backingScaleFactor > 0
+                      ? button.window.backingScaleFactor
+                      : 2.0;
+  NSString *key = [NSString
+      stringWithFormat:@"%.1f|%.1f|%d|%@|%@", slot.size.width, scale,
+                       useSystemColors(), button.effectiveAppearance.name,
+                       statusTextColor()];
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  g_fanLayer.bounds = CGRectMake(0, 0, slot.size.width, slot.size.height);
+  g_fanLayer.position =
+      CGPointMake(slot.size.width / 2.0, slot.size.height / 2.0);
+  if (![key isEqualToString:g_fanLayerKey]) {
+    NSImage *symbol = fanSymbolImage(slot.size.width, button);
+    g_fanLayer.contentsScale = scale;
+    g_fanLayer.contents = [symbol layerContentsForContentsScale:scale];
+    g_fanLayerKey = key;
+  }
+  [CATransaction commit];
+
+  int rpm = fastestFanRpm(&g_statusMetrics, 2);
+  if (rpm <= 0) {
+    // Stopped fans leave the symbol upright.
+    [g_fanLayer removeAnimationForKey:kFanSpinKey];
+    g_fanLayer.speed = 1;
+    g_fanLayer.timeOffset = 0;
+    g_fanLayer.beginTime = 0;
     return;
-  g_fanTimer = [NSTimer
-      timerWithTimeInterval:kFanFrameInterval
-                    repeats:YES
-                      block:^(NSTimer *timer) {
-                        int rpm = fastestFanRpm(&g_statusMetrics, 2);
-                        NSWindow *window =
-                            g_delegate.statusItem.button.window;
-                        if (rpm <= 0 ||
-                            (window && !(window.occlusionState &
-                                         NSWindowOcclusionStateVisible)))
-                          return;
-                        // 8 to 36 degrees a frame, about a fifth of a turn
-                        // to a full turn a second.
-                        CGFloat step =
-                            MAX(8.0, MIN(36.0, rpm / 6000.0 * 36.0));
-                        g_fanAngle = fmod(g_fanAngle - step, 360.0);
-                        renderStatusImage();
-                      }];
-  g_fanTimer.tolerance = kFanFrameInterval / 4;
-  [[NSRunLoop mainRunLoop] addTimer:g_fanTimer forMode:NSRunLoopCommonModes];
+  }
+  if (![g_fanLayer animationForKey:kFanSpinKey]) {
+    // One turn a second at speed 1; the layer's speed scales it.
+    CABasicAnimation *spin =
+        [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+    spin.fromValue = @0;
+    spin.toValue = @(-2 * M_PI);
+    spin.duration = 1.0;
+    spin.repeatCount = HUGE_VALF;
+    spin.removedOnCompletion = NO;
+    [g_fanLayer addAnimation:spin forKey:kFanSpinKey];
+  }
+  // A fifth of a turn to a full turn a second across the range of a fan.
+  // The speed is changed where the layer's clock stands, so the symbol
+  // carries on from the angle it is at instead of jumping.
+  float speed = (float)MAX(0.2, MIN(1.0, rpm / 6000.0));
+  if (fabsf(g_fanLayer.speed - speed) > 0.02f) {
+    CFTimeInterval now = CACurrentMediaTime();
+    g_fanLayer.timeOffset = [g_fanLayer convertTime:now fromLayer:nil];
+    g_fanLayer.beginTime = now;
+    g_fanLayer.speed = speed;
+  }
 }
 
 @implementation MactopMenuBarDelegate
@@ -3572,7 +3658,7 @@ static void updateFanAnimation(void) {
     g_statusMetrics = metrics;
     g_haveStatusMetrics = YES;
     renderStatusImage();
-    updateFanAnimation();
+    updateFanOverlay();
 
     // Clear title as it is now drawn in image
     self.statusItem.button.title = @"";
