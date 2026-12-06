@@ -62,6 +62,8 @@ typedef struct {
     int mem_pressure_level;
     double mem_pressure_percent;
     char mem_pressure_state[24];
+    double chip_watts;
+    int on_battery;
     int battery_present;
     double battery_watts;
     int adapter_shown;
@@ -163,8 +165,10 @@ type MenuBarSlowInfo struct {
 	// Power into the battery in watts: above zero while it charges, below
 	// while it runs the machine. Its charge is not sent: the system's own
 	// battery item shows that right beside this one.
-	BatteryPresent bool    `json:"battery_present"`
-	BatteryWatts   float64 `json:"battery_watts"`
+	BatteryPresent bool `json:"battery_present"`
+	// OnBattery is set while the battery, not an adapter, runs the machine.
+	OnBattery    bool    `json:"on_battery"`
+	BatteryWatts float64 `json:"battery_watts"`
 	// Power coming in from the adapter and its rating, sent as shown only
 	// while the first differs from what the system draws.
 	AdapterShown      bool    `json:"adapter_shown"`
@@ -194,6 +198,7 @@ func currentMenuBarSlowInfo() MenuBarSlowInfo {
 	info := MenuBarSlowInfo{}
 	if bat := GetBatteryInfo(); bat.Present {
 		info.BatteryPresent = true
+		info.OnBattery = !bat.OnACPower
 		info.BatteryWatts = bat.PowerWatts
 	}
 	if adapter, ok := GetAdapterPower(); ok && adapterWorthShowing(adapter, info.BatteryWatts) {
@@ -668,6 +673,8 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	// below, so passing it here made the row repeat "Total".
 	cm.package_watts = C.double(p.CPUMetrics.SystemW)
 	cm.total_watts = C.double(p.CPUMetrics.PackageW)
+	cm.chip_watts = C.double(p.CPUMetrics.ChipW)
+	cm.on_battery = C.int(boolToInt(&p.Slow.OnBattery, 0))
 
 	cm.gpu_freq_mhz = C.int(p.GPUMetrics.FreqMHz)
 	cm.cpu_temp = C.double(p.CPUMetrics.CPUTemp)
