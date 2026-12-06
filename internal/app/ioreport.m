@@ -836,6 +836,24 @@ static double readSystemPower(io_connect_t conn) {
   return 0;
 }
 
+// Power of the built-in display's backlight, from SMC "PDBR". On an M5 Max
+// MacBook Pro it read 0.2 / 0.8 / 2.7 / 4.7 W at 5 / 40 / 70 / 100 % brightness
+// with nothing else changed, and PSTR moved by about as much between the two
+// ends (3.3 W against 3.9 W over 32 samples each), so it is part of the
+// system total rather than beside it. It is the backlight alone, not the
+// panel's own electronics. 0 where the key is absent: desktops, for one.
+static double readDisplayBacklightPower(io_connect_t conn) {
+  static int present = -1;
+  if (present < 0) {
+    SMCKeyData_t val;
+    present = SMCReadKey(conn, "PDBR", &val) == kIOReturnSuccess ? 1 : 0;
+  }
+  if (!present)
+    return 0;
+  double w = SMCGetFloatValue(conn, "PDBR");
+  return (w > 0 && w <= kMaxPlausiblePowerWatts) ? w : 0;
+}
+
 // DRAM power from SMC "PZD1", "PZD2", ... (one per die), for when the
 // Energy Model DRAM counters are gated (macOS 27). On an M5 Max, PZD1 rose
 // from 1.8 W to 5.9 / 8.0 / 12.8 / 14.0 W with 1 / 2 / 4 / 8 memory-streaming
@@ -1842,6 +1860,7 @@ typedef struct {
   double gpuSramPower;
   double systemPower;
   double chipPower;
+  double displayPower;
   int gpuFreqMHz;
   double gpuActive;
   double aneActive;
@@ -4352,6 +4371,7 @@ PowerMetrics samplePowerMetrics(int durationMs) {
 
   if (g_smcConn) {
     metrics.systemPower = readSystemPower(g_smcConn);
+    metrics.displayPower = readDisplayBacklightPower(g_smcConn);
   }
 
   // Read fan data
