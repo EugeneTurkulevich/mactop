@@ -71,6 +71,8 @@ typedef struct {
   char mem_pressure_state[24];
   double chip_watts;
   double display_watts;
+  double ssd_watts;
+  double keyboard_watts;
   int on_battery;
   int battery_present;
   double battery_watts;
@@ -696,6 +698,8 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *powerBatteryItem;
 @property(strong, nonatomic) MactopRow *powerChipRestItem;
 @property(strong, nonatomic) MactopRow *powerDisplayItem;
+@property(strong, nonatomic) MactopRow *powerKeyboardItem;
+@property(strong, nonatomic) MactopRow *powerSsdItem;
 @property(strong, nonatomic) MactopRow *powerHeaderItem;
 @property(strong, nonatomic) MactopRow *powerAdapterItem;
 @property(strong, nonatomic) MactopRow *cpuESparkItem;
@@ -3536,6 +3540,11 @@ static void buildMenu(void) {
     g_delegate.powerDisplayItem =
         makeMetricItem(withColon(@"TempCategory_Display"), dash);
     g_delegate.powerDisplayItem.hidden = YES;
+    g_delegate.powerKeyboardItem =
+        makeMetricItem(withColon(@"Menu_Keyboard"), dash);
+    g_delegate.powerKeyboardItem.hidden = YES;
+    g_delegate.powerSsdItem = makeMetricItem(@"SSD:", dash);
+    g_delegate.powerSsdItem.hidden = YES;
     g_delegate.powerTotalItem = makeMetricItem(localize(@"Menu_Total"), dash);
     g_delegate.powerPackageItem =
         makeMetricItem(localize(@"Menu_System"), dash);
@@ -3701,7 +3710,8 @@ static void buildMenu(void) {
           powerHeader, g_delegate.powerTotalItem, g_delegate.powerCpuItem,
           g_delegate.powerGpuItem, g_delegate.powerAneItem,
           g_delegate.powerDramItem, g_delegate.powerChipRestItem,
-          g_delegate.powerDisplayItem, g_delegate.powerPackageItem,
+          g_delegate.powerDisplayItem, g_delegate.powerKeyboardItem,
+          g_delegate.powerSsdItem, g_delegate.powerPackageItem,
           g_delegate.powerBatteryItem, g_delegate.powerAdapterItem
         ],
         @[
@@ -3935,10 +3945,11 @@ typedef struct {
   // What the chip spends beyond the four parts above; below zero when the
   // chip's own counter is not known and the row is left out.
   double chipRest;
-  // The backlight of the built-in display; 0 when there is none to read.
-  double display;
-  // What the machine spends outside the chip and the backlight: storage,
-  // radios, conversion losses. Without the chip's counter, everything
+  // Outside the chip: the backlight of the built-in display, that of the
+  // keyboard, and the SSD; each 0 when there is none to read.
+  double display, keyboard, ssd;
+  // What the machine spends outside the chip and the three above: radios,
+  // sound, ports, conversion losses. Without the chip's counter, everything
   // unnamed.
   double machineRest;
   BOOL averaged;
@@ -3950,17 +3961,18 @@ typedef struct {
 // disagreement of several watts that is not there.
 static const double kPanelPowerWindow = 10.0;
 #define kPanelPowerSamples 64
-#define kPanelPowerFields 7
+#define kPanelPowerFields 9
 
 static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
-  // total, cpu, gpu, ane, dram, chip, display
+  // total, cpu, gpu, ane, dram, chip, display, keyboard, ssd
   static double ring[kPanelPowerSamples][kPanelPowerFields];
   static double ringAt[kPanelPowerSamples];
   static int ringNext = 0, ringCount = 0;
   double now = [NSDate timeIntervalSinceReferenceDate];
   double sample[kPanelPowerFields] = {
       m->total_watts, m->cpu_watts,  m->gpu_watts,    m->ane_watts,
-      m->dram_watts,  m->chip_watts, m->display_watts};
+      m->dram_watts,  m->chip_watts, m->display_watts, m->keyboard_watts,
+      m->ssd_watts};
   memcpy(ring[ringNext], sample, sizeof(sample));
   ringAt[ringNext] = now;
   ringNext = (ringNext + 1) % kPanelPowerSamples;
@@ -3984,7 +3996,7 @@ static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
       v[k] = sum[k] / n;
   }
 
-  panel_power_t p = {v[0], v[1], v[2], v[3], v[4], -1, 0, 0, averaged};
+  panel_power_t p = {v[0], v[1], v[2], v[3], v[4], -1, 0, 0, 0, 0, averaged};
   double named = p.cpu + p.gpu + p.ane + p.dram;
   double chip = v[5];
   double outside = p.total - named;
@@ -3992,11 +4004,15 @@ static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
     p.chipRest = MAX(0.0, chip - named);
     outside = p.total - MAX(chip, named);
   }
-  // The backlight is taken out of what is left outside the chip, and never
-  // more than is there: the two are read a moment apart.
+  // The named parts outside the chip are taken out of what is left there,
+  // and never more than is there: they are read a moment apart from it.
   outside = MAX(0.0, outside);
   p.display = MIN(MAX(0.0, v[6]), outside);
-  p.machineRest = outside - p.display;
+  outside -= p.display;
+  p.keyboard = MIN(MAX(0.0, v[7]), outside);
+  outside -= p.keyboard;
+  p.ssd = MIN(MAX(0.0, v[8]), outside);
+  p.machineRest = outside - p.ssd;
   return p;
 }
 
@@ -4525,8 +4541,21 @@ static void updateFanOverlay(void) {
     self.powerDisplayItem.hidden = pw.display <= 0;
     if (pw.display > 0) {
       v = (MactopMetricView *)self.powerDisplayItem.view;
-      [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"TempCategory_Display")]
+      // "LED": it is the backlight alone, not the panel's electronics.
+      [v setTwoToneLabel:[NSString stringWithFormat:@"%@ LED:", localize(@"TempCategory_Display")]
                    value:panelWatts(pw.display)];
+    }
+    // The keyboard's row comes and goes with its backlight.
+    self.powerKeyboardItem.hidden = pw.keyboard < 0.02;
+    if (pw.keyboard >= 0.02) {
+      v = (MactopMetricView *)self.powerKeyboardItem.view;
+      [v setTwoToneLabel:[NSString stringWithFormat:@"%@ LED:", localize(@"Menu_Keyboard")]
+                   value:panelWatts(pw.keyboard)];
+    }
+    self.powerSsdItem.hidden = pw.ssd <= 0;
+    if (pw.ssd > 0) {
+      v = (MactopMetricView *)self.powerSsdItem.view;
+      [v setTwoToneLabel:@"SSD:" value:panelWatts(pw.ssd)];
     }
     v = (MactopMetricView *)self.powerPackageItem.view;
     [v setTwoToneLabel:localize(@"Menu_System")

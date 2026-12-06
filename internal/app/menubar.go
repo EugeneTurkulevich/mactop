@@ -64,6 +64,8 @@ typedef struct {
     char mem_pressure_state[24];
     double chip_watts;
     double display_watts;
+    double ssd_watts;
+    double keyboard_watts;
     int on_battery;
     int battery_present;
     double battery_watts;
@@ -668,7 +670,9 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	cm.cpu_watts = C.double(p.CPUMetrics.CPUW)
 	cm.gpu_watts = C.double(p.GPUMetrics.Power)
 	cm.ane_watts = C.double(p.CPUMetrics.ANEW)
-	cm.dram_watts = C.double(p.CPUMetrics.DRAMW)
+	// Memory with its controller: the two are one thing to whoever reads the
+	// row, and the controller has no other place to go.
+	cm.dram_watts = C.double(p.CPUMetrics.DRAMW + p.CPUMetrics.DCSW)
 	// The "System" row: what the machine draws beyond the parts listed with
 	// it (CPU, GPU, ANE, memory). TotalPower is the same number as PackageW
 	// below, so passing it here made the row repeat "Total".
@@ -676,6 +680,8 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	cm.total_watts = C.double(p.CPUMetrics.PackageW)
 	cm.chip_watts = C.double(p.CPUMetrics.ChipW)
 	cm.display_watts = C.double(p.CPUMetrics.DisplayW)
+	cm.ssd_watts = C.double(p.CPUMetrics.SSDW)
+	cm.keyboard_watts = C.double(p.CPUMetrics.KeyboardW)
 	cm.on_battery = C.int(boolToInt(&p.Slow.OnBattery, 0))
 
 	cm.gpu_freq_mhz = C.int(p.GPUMetrics.FreqMHz)

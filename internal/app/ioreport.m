@@ -854,6 +854,30 @@ static double readDisplayBacklightPower(io_connect_t conn) {
   return (w > 0 && w <= kMaxPlausiblePowerWatts) ? w : 0;
 }
 
+// Two more SMC power keys told apart on an M5 Max MacBook Pro by moving one
+// thing at a time:
+//   PN00  the SSD. 0.34 W idle, 0.33 W with two cores busy and the disk
+//         quiet, 2.85 W while 3 GB files were written and read back.
+//   P5SR  the rail the keyboard backlight is on. 0.06 W with the backlight
+//         off, 0.37 W at half and 0.57 W at full brightness, following each
+//         of eight switches. The 0.06 W is something else on the rail and is
+//         taken off, so the figure is the backlight's.
+// Both read 0 where the key is absent.
+static const double kKeyboardRailIdleWatts = 0.06;
+
+static double readOptionalSMCPower(io_connect_t conn, const char *key,
+                                   int slot) {
+  static int present[2] = {-1, -1};
+  if (present[slot] < 0) {
+    SMCKeyData_t val;
+    present[slot] = SMCReadKey(conn, key, &val) == kIOReturnSuccess ? 1 : 0;
+  }
+  if (!present[slot])
+    return 0;
+  double w = SMCGetFloatValue(conn, key);
+  return (w > 0 && w <= kMaxPlausiblePowerWatts) ? w : 0;
+}
+
 // DRAM power from SMC "PZD1", "PZD2", ... (one per die), for when the
 // Energy Model DRAM counters are gated (macOS 27). On an M5 Max, PZD1 rose
 // from 1.8 W to 5.9 / 8.0 / 12.8 / 14.0 W with 1 / 2 / 4 / 8 memory-streaming
@@ -1863,6 +1887,8 @@ typedef struct {
   double chipPower;
   double displayPower;
   double dcsPower;
+  double ssdPower;
+  double keyboardPower;
   int gpuFreqMHz;
   double gpuActive;
   double aneActive;
@@ -4383,6 +4409,10 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   if (g_smcConn) {
     metrics.systemPower = readSystemPower(g_smcConn);
     metrics.displayPower = readDisplayBacklightPower(g_smcConn);
+    metrics.ssdPower = readOptionalSMCPower(g_smcConn, "PN00", 0);
+    metrics.keyboardPower =
+        MAX(0.0, readOptionalSMCPower(g_smcConn, "P5SR", 1) -
+                     kKeyboardRailIdleWatts);
   }
 
   // Read fan data
