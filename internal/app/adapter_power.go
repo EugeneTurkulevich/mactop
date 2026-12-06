@@ -51,8 +51,6 @@ static int mactop_read_adapter_power(int *connected, long long *rated_w,
 */
 import "C"
 
-import "math"
-
 // AdapterPower is what the battery controller says about the power adapter.
 type AdapterPower struct {
 	Connected  bool
@@ -78,21 +76,4 @@ func GetAdapterPower() (AdapterPower, bool) {
 		InWatts:    float64(inMW) / 1000.0,
 		LoadWatts:  float64(loadMW) / 1000.0,
 	}, true
-}
-
-// adapterRowThresholdWatts is how far the adapter's power has to be from the
-// system's before the panel gives it a row: the two readings are taken a
-// moment apart and differ by a fraction of a watt even when nothing else
-// draws.
-const adapterRowThresholdWatts = 0.5
-
-// adapterWorthShowing reports whether the adapter's power says something the
-// System row does not: it does while the battery charges, and while the
-// adapter gives less than the system takes.
-func adapterWorthShowing(adapter AdapterPower, batteryWatts float64) bool {
-	if !adapter.Connected || adapter.InWatts <= 0 {
-		return false
-	}
-	return math.Abs(adapter.InWatts-adapter.LoadWatts) >= adapterRowThresholdWatts ||
-		math.Abs(batteryWatts) >= adapterRowThresholdWatts
 }

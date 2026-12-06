@@ -38,10 +38,9 @@ type CPUMetrics struct {
 	// DisplayOtherW is what the lit built-in display draws beyond its
 	// backlight, an estimate (see estimateDisplayOtherPower); 0 while it is off.
 	DisplayOtherW float64
-	// WiFiW is the Wi-Fi radio, an estimate (see estimateWiFiPower); WiFiOn
-	// is whether the radio is on at all.
+	// WiFiW is the Wi-Fi radio, an estimate (see estimateWiFiPower); 0 while
+	// it is off.
 	WiFiW            float64
-	WiFiOn           bool
 	ANEActive        float64
 	ANEPowered       bool // ANEActive is binary power-domain state (M5 Max non-root), not a true %
 	ANEExclave       bool // exclave ANE (M5/M5 Max): show binary ON/idle, never a %
