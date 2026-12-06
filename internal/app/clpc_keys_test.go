@@ -58,3 +58,18 @@ func TestClpcChipEnergyReportID(t *testing.T) {
 		t.Errorf("macOS 26: got %#x, want 0", got)
 	}
 }
+
+func TestClpcDCSEnergyReportID(t *testing.T) {
+	known := map[string]uint64{
+		"com.apple.driver.AppleT6002CLPC": 0x0000001b_2d7b7fb2,
+		"com.apple.driver.AppleT6050CLPC": 0x0000001b_3d89affa,
+	}
+	for bundle, want := range known {
+		if got := clpcDCSEnergyReportID(bundle, 27); got != want {
+			t.Errorf("DCS report ID of %q = %#x, want %#x", bundle, got, want)
+		}
+	}
+	if got := clpcDCSEnergyReportID("com.apple.driver.AppleT6050CLPC", 26); got != 0 {
+		t.Errorf("macOS 26: got %#x, want 0", got)
+	}
+}
