@@ -172,6 +172,7 @@ func cpuMetricsFromSoc(m SocMetrics, coreUsages []float64, avgUsage float64, thr
 		DCSW:             plausiblePowerW(m.DCSPower),
 		SSDW:             plausiblePowerW(m.SSDPower),
 		KeyboardW:        plausiblePowerW(m.KeyboardPower),
+		DisplayOtherW:    estimateDisplayOtherPower(m.DisplayOn),
 		PackageW:         m.TotalPower,
 		Throttled:        throttled,
 		CPUTemp:          float64(m.CPUTemp),

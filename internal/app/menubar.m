@@ -73,6 +73,7 @@ typedef struct {
   double display_watts;
   double ssd_watts;
   double keyboard_watts;
+  double display_other_watts;
   double fan_watts;
   int on_battery;
   int battery_present;
@@ -250,6 +251,7 @@ static void layoutPanel(void);
 static void closePanel(void);
 static NSString *historyHeaderTitle(void);
 static NSString *panelFansLabel(void);
+static NSString *panelDisplayOtherLabel(void);
 
 // ---- Status item geometry ----
 // Bars have one fixed width. The per-core CPU bar is the exception: it gets a
@@ -700,6 +702,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *powerBatteryItem;
 @property(strong, nonatomic) MactopRow *powerChipRestItem;
 @property(strong, nonatomic) MactopRow *powerDisplayItem;
+@property(strong, nonatomic) MactopRow *powerDisplayOtherItem;
 @property(strong, nonatomic) MactopRow *powerKeyboardItem;
 @property(strong, nonatomic) MactopRow *powerSsdItem;
 @property(strong, nonatomic) MactopRow *powerFansItem;
@@ -3551,6 +3554,9 @@ static void buildMenu(void) {
     g_delegate.powerDisplayItem =
         makeMetricItem(withColon(@"TempCategory_Display"), dash);
     g_delegate.powerDisplayItem.hidden = YES;
+    g_delegate.powerDisplayOtherItem =
+        makeMetricItem(panelDisplayOtherLabel(), dash);
+    g_delegate.powerDisplayOtherItem.hidden = YES;
     g_delegate.powerKeyboardItem =
         makeMetricItem(withColon(@"Menu_Keyboard"), dash);
     g_delegate.powerKeyboardItem.hidden = YES;
@@ -3723,7 +3729,8 @@ static void buildMenu(void) {
           powerHeader, g_delegate.powerTotalItem, g_delegate.powerCpuItem,
           g_delegate.powerGpuItem, g_delegate.powerAneItem,
           g_delegate.powerDramItem, g_delegate.powerChipRestItem,
-          g_delegate.powerDisplayItem, g_delegate.powerKeyboardItem,
+          g_delegate.powerDisplayItem, g_delegate.powerDisplayOtherItem,
+          g_delegate.powerKeyboardItem,
           g_delegate.powerSsdItem, g_delegate.powerFansItem,
           g_delegate.powerPackageItem,
           g_delegate.powerBatteryItem, g_delegate.powerAdapterItem
@@ -3962,6 +3969,13 @@ static NSString *panelFansLabel(void) {
       stringByAppendingString:@":"] copy];
 }
 
+// "Display Other:", from the two words the temperature groups already have
+// in every language.
+static NSString *panelDisplayOtherLabel(void) {
+  return [NSString stringWithFormat:@"%@ %@:", localize(@"TempCategory_Display"),
+                                    localize(@"TempCategory_Other")];
+}
+
 // The figures of the panel's POWER rows.
 typedef struct {
   double total, cpu, gpu, ane, dram;
@@ -3971,6 +3985,8 @@ typedef struct {
   // Outside the chip: the backlight of the built-in display, that of the
   // keyboard, and the SSD; each 0 when there is none to read.
   double display, keyboard, ssd;
+  // What the lit display draws beyond its backlight, an estimate.
+  double displayOther;
   // The fans, estimated from their speed; 0 while they are still.
   double fans;
   // What the machine spends outside the chip and the three above: radios,
@@ -3986,10 +4002,11 @@ typedef struct {
 // disagreement of several watts that is not there.
 static const double kPanelPowerWindow = 10.0;
 #define kPanelPowerSamples 64
-#define kPanelPowerFields 10
+#define kPanelPowerFields 11
 
 static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
-  // total, cpu, gpu, ane, dram, chip, display, keyboard, ssd, fans
+  // total, cpu, gpu, ane, dram, chip, display, keyboard, ssd, fans,
+  // display other
   static double ring[kPanelPowerSamples][kPanelPowerFields];
   static double ringAt[kPanelPowerSamples];
   static int ringNext = 0, ringCount = 0;
@@ -3997,7 +4014,7 @@ static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
   double sample[kPanelPowerFields] = {
       m->total_watts, m->cpu_watts,  m->gpu_watts,    m->ane_watts,
       m->dram_watts,  m->chip_watts, m->display_watts, m->keyboard_watts,
-      m->ssd_watts,   m->fan_watts};
+      m->ssd_watts,   m->fan_watts,  m->display_other_watts};
   memcpy(ring[ringNext], sample, sizeof(sample));
   ringAt[ringNext] = now;
   ringNext = (ringNext + 1) % kPanelPowerSamples;
@@ -4022,7 +4039,8 @@ static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
   }
 
   panel_power_t p = {v[0], v[1], v[2], v[3], v[4], -1,
-                     0,    0,    0,    0,    0,    averaged};
+                     0,    0,    0,    0,    0,    0,
+                     averaged};
   double named = p.cpu + p.gpu + p.ane + p.dram;
   double chip = v[5];
   double outside = p.total - named;
@@ -4040,7 +4058,9 @@ static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
   p.ssd = MIN(MAX(0.0, v[8]), outside);
   outside -= p.ssd;
   p.fans = MIN(MAX(0.0, v[9]), outside);
-  p.machineRest = outside - p.fans;
+  outside -= p.fans;
+  p.displayOther = MIN(MAX(0.0, v[10]), outside);
+  p.machineRest = outside - p.displayOther;
   return p;
 }
 
@@ -4572,6 +4592,15 @@ static void updateFanOverlay(void) {
       // "LED": it is the backlight alone, not the panel's electronics.
       [v setTwoToneLabel:[NSString stringWithFormat:@"%@ LED:", localize(@"TempCategory_Display")]
                    value:panelWatts(pw.display)];
+    }
+    // An estimate like the fans' row below, and marked the same way. It
+    // comes and goes with the display.
+    self.powerDisplayOtherItem.hidden = pw.displayOther < 0.0005;
+    if (pw.displayOther >= 0.0005) {
+      v = (MactopMetricView *)self.powerDisplayOtherItem.view;
+      [v setTwoToneLabel:panelDisplayOtherLabel()
+                   value:[@"\u2248 " stringByAppendingString:
+                                         panelWatts(pw.displayOther)]];
     }
     // The keyboard's row comes and goes with its backlight.
     self.powerKeyboardItem.hidden = pw.keyboard < 0.02;

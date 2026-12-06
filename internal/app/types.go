@@ -34,7 +34,10 @@ type CPUMetrics struct {
 	DCSW float64
 	// SSDW is the internal SSD and KeyboardW the keyboard backlight, parts of
 	// the total; 0 when unknown.
-	SSDW, KeyboardW  float64
+	SSDW, KeyboardW float64
+	// DisplayOtherW is what the lit built-in display draws beyond its
+	// backlight, an estimate (see estimateDisplayOtherPower); 0 while it is off.
+	DisplayOtherW    float64
 	ANEActive        float64
 	ANEPowered       bool // ANEActive is binary power-domain state (M5 Max non-root), not a true %
 	ANEExclave       bool // exclave ANE (M5/M5 Max): show binary ON/idle, never a %
