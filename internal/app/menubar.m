@@ -69,6 +69,8 @@ typedef struct {
   int mem_pressure_level;
   double mem_pressure_percent;
   char mem_pressure_state[24];
+  double chip_watts;
+  int on_battery;
   int battery_present;
   double battery_watts;
   int adapter_shown;
@@ -691,6 +693,8 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *powerAneItem;
 @property(strong, nonatomic) MactopRow *powerDramItem;
 @property(strong, nonatomic) MactopRow *powerBatteryItem;
+@property(strong, nonatomic) MactopRow *powerChipRestItem;
+@property(strong, nonatomic) MactopRow *powerHeaderItem;
 @property(strong, nonatomic) MactopRow *powerAdapterItem;
 @property(strong, nonatomic) MactopRow *cpuESparkItem;
 @property(strong, nonatomic) MactopRow *cpuPSparkItem;
@@ -3536,6 +3540,10 @@ static void buildMenu(void) {
     g_delegate.diskFreeItem.hidden = YES;
 
     MactopRow *powerHeader = makeHeaderItem(localize(@"Menu_POWER"));
+    g_delegate.powerHeaderItem = powerHeader;
+    g_delegate.powerChipRestItem =
+        makeMetricItem(localize(@"Menu_SoCOther"), dash);
+    g_delegate.powerChipRestItem.hidden = YES;
     g_delegate.powerTotalItem = makeMetricItem(localize(@"Menu_Total"), dash);
     g_delegate.powerPackageItem =
         makeMetricItem(localize(@"Menu_System"), dash);
@@ -3698,9 +3706,10 @@ static void buildMenu(void) {
       ],
       @[
         @[
-          powerHeader, g_delegate.powerTotalItem, g_delegate.powerPackageItem,
-          g_delegate.powerCpuItem, g_delegate.powerGpuItem,
-          g_delegate.powerAneItem, g_delegate.powerDramItem,
+          powerHeader, g_delegate.powerTotalItem, g_delegate.powerCpuItem,
+          g_delegate.powerGpuItem, g_delegate.powerAneItem,
+          g_delegate.powerDramItem, g_delegate.powerChipRestItem,
+          g_delegate.powerPackageItem,
           g_delegate.powerBatteryItem, g_delegate.powerAdapterItem
         ],
         @[
@@ -3926,6 +3935,68 @@ static NSString *panelSystemVersion(void) {
                                             (long)v.minorVersion];
   }
   return text;
+}
+
+// The figures of the panel's POWER rows.
+typedef struct {
+  double total, cpu, gpu, ane, dram;
+  // What the chip spends beyond the four parts above; below zero when the
+  // chip's own counter is not known and the row is left out.
+  double chipRest;
+  // What the machine spends outside the chip: display, storage, radios,
+  // conversion losses. Without the chip's counter, everything unnamed.
+  double machineRest;
+  BOOL averaged;
+} panel_power_t;
+
+// On battery the rows are means over this many seconds. The battery's own
+// reading, shown a few rows down, is averaged by its controller over about
+// that long, and a Total that jumps every second beside it reads as a
+// disagreement of several watts that is not there.
+static const double kPanelPowerWindow = 10.0;
+#define kPanelPowerSamples 64
+
+static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
+  // total, cpu, gpu, ane, dram, chip
+  static double ring[kPanelPowerSamples][6];
+  static double ringAt[kPanelPowerSamples];
+  static int ringNext = 0, ringCount = 0;
+  double now = [NSDate timeIntervalSinceReferenceDate];
+  double sample[6] = {m->total_watts, m->cpu_watts,  m->gpu_watts,
+                      m->ane_watts,   m->dram_watts, m->chip_watts};
+  memcpy(ring[ringNext], sample, sizeof(sample));
+  ringAt[ringNext] = now;
+  ringNext = (ringNext + 1) % kPanelPowerSamples;
+  if (ringCount < kPanelPowerSamples)
+    ringCount++;
+
+  double v[6];
+  memcpy(v, sample, sizeof(v));
+  BOOL averaged = m->on_battery != 0;
+  if (averaged) {
+    double sum[6] = {0};
+    int n = 0;
+    for (int i = 0; i < ringCount; i++) {
+      if (now - ringAt[i] > kPanelPowerWindow)
+        continue;
+      for (int k = 0; k < 6; k++)
+        sum[k] += ring[i][k];
+      n++;
+    }
+    for (int k = 0; k < 6 && n > 0; k++)
+      v[k] = sum[k] / n;
+  }
+
+  panel_power_t p = {v[0], v[1], v[2], v[3], v[4], -1, 0, averaged};
+  double named = p.cpu + p.gpu + p.ane + p.dram;
+  double chip = v[5];
+  if (chip > 0) {
+    p.chipRest = MAX(0.0, chip - named);
+    p.machineRest = MAX(0.0, p.total - MAX(chip, named));
+  } else {
+    p.machineRest = MAX(0.0, p.total - named);
+  }
+  return p;
 }
 
 static int fastestFanRpm(const menubar_metrics_t *m, int limit) {
@@ -4417,24 +4488,42 @@ static void updateFanOverlay(void) {
                                                   metrics.disk_total_gb)]];
     }
 
+    // The rows of the section add up to Total: the four parts that have a
+    // counter, what else the chip spends, and what the rest of the machine
+    // does. On battery they are means over the last seconds; see
+    // panelPowerRows.
+    panel_power_t pw = panelPowerRows(&metrics);
+    MactopLabelView *powerHeaderView =
+        (MactopLabelView *)self.powerHeaderItem.view;
+    powerHeaderView.label.stringValue =
+        pw.averaged
+            ? [NSString stringWithFormat:@"%@ \u00B7 \u2300 %.0f s",
+                                         localize(@"Menu_POWER"),
+                                         kPanelPowerWindow]
+            : localize(@"Menu_POWER");
     v = (MactopMetricView *)self.powerTotalItem.view;
-    [v setTwoToneLabel:localize(@"Menu_Total")
-                 value:panelWatts(metrics.total_watts)];
-    v = (MactopMetricView *)self.powerPackageItem.view;
-    [v setTwoToneLabel:localize(@"Menu_System")
-                 value:panelWatts(metrics.package_watts)];
+    [v setTwoToneLabel:localize(@"Menu_Total") value:panelWatts(pw.total)];
     v = (MactopMetricView *)self.powerCpuItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Menu_CPU")]
-                 value:panelWatts(metrics.cpu_watts)];
+                 value:panelWatts(pw.cpu)];
     v = (MactopMetricView *)self.powerGpuItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Menu_GPU")]
-                 value:panelWatts(metrics.gpu_watts)];
+                 value:panelWatts(pw.gpu)];
     v = (MactopMetricView *)self.powerAneItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Overlay_ANE")]
-                 value:panelWatts(metrics.ane_watts)];
+                 value:panelWatts(pw.ane)];
     v = (MactopMetricView *)self.powerDramItem.view;
     [v setTwoToneLabel:[NSString stringWithFormat:@"%@:", localize(@"Overlay_Memory")]
-                 value:panelWatts(metrics.dram_watts)];
+                 value:panelWatts(pw.dram)];
+    self.powerChipRestItem.hidden = pw.chipRest < 0;
+    if (pw.chipRest >= 0) {
+      v = (MactopMetricView *)self.powerChipRestItem.view;
+      [v setTwoToneLabel:localize(@"Menu_SoCOther")
+                   value:panelWatts(pw.chipRest)];
+    }
+    v = (MactopMetricView *)self.powerPackageItem.view;
+    [v setTwoToneLabel:localize(@"Menu_System")
+                 value:panelWatts(pw.machineRest)];
 
     // Only the power into or out of the battery: its charge is in the
     // system's own battery item, a few icons away.

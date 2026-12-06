@@ -41,3 +41,20 @@ func TestClpcCPUEnergyReportIDUnknown(t *testing.T) {
 		}
 	}
 }
+
+func TestClpcChipEnergyReportID(t *testing.T) {
+	// As macmon's catalog lists them for macOS 27; the M5 Max one was read
+	// on hardware.
+	known := map[string]uint64{
+		"com.apple.driver.AppleT6002CLPC": 0x00000009_e16c1380,
+		"com.apple.driver.AppleT6050CLPC": 0x00000009_958cfda5,
+	}
+	for bundle, want := range known {
+		if got := clpcChipEnergyReportID(bundle, 27); got != want {
+			t.Errorf("chip report ID of %q = %#x, want %#x", bundle, got, want)
+		}
+	}
+	if got := clpcChipEnergyReportID("com.apple.driver.AppleT6050CLPC", 26); got != 0 {
+		t.Errorf("macOS 26: got %#x, want 0", got)
+	}
+}
