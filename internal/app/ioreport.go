@@ -69,6 +69,7 @@ typedef struct {
     double dramPower;
     double gpuSramPower;
     double systemPower;
+    double chipPower;
     int gpuFreqMHz;
     double gpuActive;
     double aneActive;
@@ -147,12 +148,15 @@ type TempSensor struct {
 }
 
 type SocMetrics struct {
-	CPUPower        float64 `json:"cpu_power"`
-	GPUPower        float64 `json:"gpu_power"`
-	ANEPower        float64 `json:"ane_power"`
-	DRAMPower       float64 `json:"dram_power"`
-	GPUSRAMPower    float64 `json:"gpu_sram_power"`
-	SystemPower     float64 `json:"system_power"`
+	CPUPower     float64 `json:"cpu_power"`
+	GPUPower     float64 `json:"gpu_power"`
+	ANEPower     float64 `json:"ane_power"`
+	DRAMPower    float64 `json:"dram_power"`
+	GPUSRAMPower float64 `json:"gpu_sram_power"`
+	SystemPower  float64 `json:"system_power"`
+	// ChipPower is the whole chip by the AppleCLPC driver's account; 0 where
+	// that report is not known.
+	ChipPower       float64 `json:"chip_power,omitempty"`
 	TotalPower      float64 `json:"total_power"`
 	GPUFreqMHz      int32   `json:"gpu_freq_mhz"`
 	GPUActive       float64 `json:"gpu_active"`
@@ -299,6 +303,7 @@ func sampleSocMetrics(durationMs int) SocMetrics {
 		DRAMPower:        float64(pm.dramPower),
 		GPUSRAMPower:     float64(pm.gpuSramPower),
 		SystemPower:      float64(pm.systemPower),
+		ChipPower:        float64(pm.chipPower),
 		TotalPower:       float64(pm.cpuPower) + float64(pm.gpuPower) + float64(pm.anePower) + float64(pm.dramPower) + float64(pm.gpuSramPower),
 		GPUFreqMHz:       int32(pm.gpuFreqMHz),
 		GPUActive:        float64(pm.gpuActive),

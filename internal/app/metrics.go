@@ -167,6 +167,7 @@ func cpuMetricsFromSoc(m SocMetrics, coreUsages []float64, avgUsage float64, thr
 		DRAMW:            m.DRAMPower,
 		GPUSRAMW:         m.GPUSRAMPower,
 		SystemW:          m.SystemPower,
+		ChipW:            plausiblePowerW(m.ChipPower),
 		PackageW:         m.TotalPower,
 		Throttled:        throttled,
 		CPUTemp:          float64(m.CPUTemp),

@@ -23,3 +23,7 @@ func clpcCPUEnergyReportID(bundle string, osMajor int) uint64 {
 func clpcANEEnergyReportID(bundle string, osMajor int) uint64 {
 	return clpcReportID(bundle, osMajor, C.CLPC_COUNTER_ANE)
 }
+
+func clpcChipEnergyReportID(bundle string, osMajor int) uint64 {
+	return clpcReportID(bundle, osMajor, C.CLPC_COUNTER_CHIP)
+}
