@@ -3692,12 +3692,6 @@ static void buildMenu(void) {
           g_delegate.tempDisplayItem
         ],
         @[
-          g_delegate.fanHeaderItem, g_delegate.fan0Item, g_delegate.fan1Item,
-          g_delegate.fan2Item, g_delegate.fan3Item
-        ],
-        // The power section fills the third column by itself, so the disk
-        // goes under the shortest one.
-        @[
           diskHeader, g_delegate.diskItem, g_delegate.diskWriteItem,
           g_delegate.diskFreeItem
         ]
@@ -3725,6 +3719,13 @@ static void buildMenu(void) {
           g_delegate.powerSsdItem, g_delegate.powerFansItem,
           g_delegate.powerPackageItem,
           g_delegate.powerBatteryItem, g_delegate.powerAdapterItem
+        ],
+        // The fans' two or three rows are what evens the columns out: under
+        // the power section they leave the first one, with its temperatures
+        // and the disk, no taller than this.
+        @[
+          g_delegate.fanHeaderItem, g_delegate.fan0Item, g_delegate.fan1Item,
+          g_delegate.fan2Item, g_delegate.fan3Item
         ]
       ]
     ];
