@@ -66,6 +66,7 @@ typedef struct {
     double display_watts;
     double ssd_watts;
     double keyboard_watts;
+    double fan_watts;
     int on_battery;
     int battery_present;
     double battery_watts;
@@ -682,6 +683,7 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	cm.display_watts = C.double(p.CPUMetrics.DisplayW)
 	cm.ssd_watts = C.double(p.CPUMetrics.SSDW)
 	cm.keyboard_watts = C.double(p.CPUMetrics.KeyboardW)
+	cm.fan_watts = C.double(estimateFanPower(p.CPUMetrics.Fans))
 	cm.on_battery = C.int(boolToInt(&p.Slow.OnBattery, 0))
 
 	cm.gpu_freq_mhz = C.int(p.GPUMetrics.FreqMHz)
