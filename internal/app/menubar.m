@@ -74,6 +74,8 @@ typedef struct {
   double ssd_watts;
   double keyboard_watts;
   double display_other_watts;
+  double wifi_watts;
+  int wifi_on;
   double fan_watts;
   int on_battery;
   int battery_present;
@@ -718,6 +720,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong, nonatomic) MactopRow *powerDisplayOtherItem;
 @property(strong, nonatomic) MactopRow *powerKeyboardItem;
 @property(strong, nonatomic) MactopRow *powerSsdItem;
+@property(strong, nonatomic) MactopRow *powerWifiItem;
 @property(strong, nonatomic) MactopRow *powerFansItem;
 @property(strong, nonatomic) MactopRow *powerHeaderItem;
 @property(strong, nonatomic) MactopRow *powerAdapterItem;
@@ -3575,6 +3578,8 @@ static void buildMenu(void) {
     g_delegate.powerKeyboardItem.hidden = YES;
     g_delegate.powerSsdItem = makeMetricItem(@"SSD:", dash);
     g_delegate.powerSsdItem.hidden = YES;
+    g_delegate.powerWifiItem = makeMetricItem(@"Wi-Fi:", dash);
+    g_delegate.powerWifiItem.hidden = YES;
     g_delegate.powerFansItem = makeMetricItem(panelFansLabel(), dash);
     g_delegate.powerFansItem.hidden = YES;
     g_delegate.powerTotalItem = makeMetricItem(localize(@"Menu_Total"), dash);
@@ -3746,7 +3751,8 @@ static void buildMenu(void) {
           g_delegate.powerAneItem, g_delegate.powerDramItem,
           g_delegate.powerChipRestItem, g_delegate.powerDisplayItem,
           g_delegate.powerDisplayOtherItem, g_delegate.powerKeyboardItem,
-          g_delegate.powerSsdItem, g_delegate.powerFansItem,
+          g_delegate.powerSsdItem, g_delegate.powerWifiItem,
+          g_delegate.powerFansItem,
           g_delegate.powerPackageItem, g_delegate.powerTotalItem,
           g_delegate.powerBatteryItem, g_delegate.powerAdapterItem
         ],
@@ -4002,6 +4008,8 @@ typedef struct {
   double display, keyboard, ssd;
   // What the lit display draws beyond its backlight, an estimate.
   double displayOther;
+  // The Wi-Fi radio, an estimate from the time it is out of power save.
+  double wifi;
   // The fans, estimated from their speed; 0 while they are still.
   double fans;
   // What the machine spends outside the chip and the three above: radios,
@@ -4017,11 +4025,11 @@ typedef struct {
 // disagreement of several watts that is not there.
 static const double kPanelPowerWindow = 10.0;
 #define kPanelPowerSamples 64
-#define kPanelPowerFields 11
+#define kPanelPowerFields 12
 
 static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
   // total, cpu, gpu, ane, dram, chip, display, keyboard, ssd, fans,
-  // display other
+  // display other, wifi
   static double ring[kPanelPowerSamples][kPanelPowerFields];
   static double ringAt[kPanelPowerSamples];
   static int ringNext = 0, ringCount = 0;
@@ -4029,7 +4037,8 @@ static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
   double sample[kPanelPowerFields] = {
       m->total_watts, m->cpu_watts,  m->gpu_watts,    m->ane_watts,
       m->dram_watts,  m->chip_watts, m->display_watts, m->keyboard_watts,
-      m->ssd_watts,   m->fan_watts,  m->display_other_watts};
+      m->ssd_watts,   m->fan_watts,  m->display_other_watts,
+      m->wifi_watts};
   memcpy(ring[ringNext], sample, sizeof(sample));
   ringAt[ringNext] = now;
   ringNext = (ringNext + 1) % kPanelPowerSamples;
@@ -4055,7 +4064,7 @@ static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
 
   panel_power_t p = {v[0], v[1], v[2], v[3], v[4], -1,
                      0,    0,    0,    0,    0,    0,
-                     averaged};
+                     0,    averaged};
   double named = p.cpu + p.gpu + p.ane + p.dram;
   double chip = v[5];
   double outside = p.total - named;
@@ -4075,7 +4084,9 @@ static panel_power_t panelPowerRows(const menubar_metrics_t *m) {
   p.fans = MIN(MAX(0.0, v[9]), outside);
   outside -= p.fans;
   p.displayOther = MIN(MAX(0.0, v[10]), outside);
-  p.machineRest = outside - p.displayOther;
+  outside -= p.displayOther;
+  p.wifi = MIN(MAX(0.0, v[11]), outside);
+  p.machineRest = outside - p.wifi;
   return p;
 }
 
@@ -4636,6 +4647,15 @@ static void updateFanOverlay(void) {
                              ? [@"\u2248 " stringByAppendingString:
                                                panelWatts(pw.fans)]
                              : panelWatts(0)];
+    }
+    // An estimate too. The row stays while the radio is on, whatever it
+    // reads, so the section does not change height as the radio dozes.
+    self.powerWifiItem.hidden = metrics.wifi_on == 0;
+    if (metrics.wifi_on != 0) {
+      v = (MactopMetricView *)self.powerWifiItem.view;
+      [v setTwoToneLabel:@"Wi-Fi:"
+                   value:[@"\u2248 " stringByAppendingString:
+                                         panelWatts(pw.wifi)]];
     }
     self.powerSsdItem.hidden = pw.ssd <= 0;
     if (pw.ssd > 0) {

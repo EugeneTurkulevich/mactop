@@ -75,6 +75,7 @@ typedef struct {
     double ssdPower;
     double keyboardPower;
     int displayOn;
+    double wifiAwake;
     int gpuFreqMHz;
     double gpuActive;
     double aneActive;
@@ -175,7 +176,10 @@ type SocMetrics struct {
 	SSDPower      float64 `json:"ssd_power,omitempty"`
 	KeyboardPower float64 `json:"keyboard_power,omitempty"`
 	// DisplayOn is whether the built-in display is lit.
-	DisplayOn       bool    `json:"display_on,omitempty"`
+	DisplayOn bool `json:"display_on,omitempty"`
+	// WiFiAwake is the share of the sample the Wi-Fi radio was out of power
+	// save, 0..1; below zero when it is off or unknown.
+	WiFiAwake       float64 `json:"wifi_awake"`
 	TotalPower      float64 `json:"total_power"`
 	GPUFreqMHz      int32   `json:"gpu_freq_mhz"`
 	GPUActive       float64 `json:"gpu_active"`
@@ -341,6 +345,7 @@ func sampleSocMetrics(durationMs int) SocMetrics {
 		SSDPower:         float64(pm.ssdPower),
 		KeyboardPower:    float64(pm.keyboardPower),
 		DisplayOn:        pm.displayOn != 0,
+		WiFiAwake:        float64(pm.wifiAwake),
 		TotalPower:       float64(pm.cpuPower) + float64(pm.gpuPower) + float64(pm.anePower) + float64(pm.dramPower) + float64(pm.gpuSramPower),
 		GPUFreqMHz:       int32(pm.gpuFreqMHz),
 		GPUActive:        float64(pm.gpuActive),
