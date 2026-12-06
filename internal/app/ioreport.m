@@ -5,6 +5,7 @@
 #include "pmp_names.h"
 #include "clpc_keys.h"
 #import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreWLAN/CoreWLAN.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -852,6 +853,21 @@ static double readDisplayBacklightPower(io_connect_t conn) {
     return 0;
   double w = SMCGetFloatValue(conn, "PDBR");
   return (w > 0 && w <= kMaxPlausiblePowerWatts) ? w : 0;
+}
+
+// Whether the built-in display is lit: there is one, it is online (the lid
+// is not shut on an external screen) and it is not asleep. 0 on a desktop
+// and where there is no window server to ask.
+static int builtinDisplayIsOn(void) {
+  CGDirectDisplayID ids[8];
+  uint32_t n = 0;
+  if (CGGetOnlineDisplayList(8, ids, &n) != kCGErrorSuccess)
+    return 0;
+  for (uint32_t i = 0; i < n; i++) {
+    if (CGDisplayIsBuiltin(ids[i]))
+      return CGDisplayIsAsleep(ids[i]) ? 0 : 1;
+  }
+  return 0;
 }
 
 // Two more SMC power keys told apart on an M5 Max MacBook Pro by moving one
@@ -1889,6 +1905,7 @@ typedef struct {
   double dcsPower;
   double ssdPower;
   double keyboardPower;
+  int displayOn;
   int gpuFreqMHz;
   double gpuActive;
   double aneActive;
@@ -4414,6 +4431,8 @@ PowerMetrics samplePowerMetrics(int durationMs) {
         MAX(0.0, readOptionalSMCPower(g_smcConn, "P5SR", 1) -
                      kKeyboardRailIdleWatts);
   }
+
+  metrics.displayOn = builtinDisplayIsOn();
 
   // Read fan data
   metrics.fanCount = readFanInfo(metrics.fans, 8);

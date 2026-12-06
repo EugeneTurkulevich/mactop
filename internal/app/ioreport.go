@@ -8,7 +8,7 @@ import (
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework CoreFoundation -framework IOKit -framework Foundation -framework CoreWLAN -lIOReport
+#cgo LDFLAGS: -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework Foundation -framework CoreWLAN -lIOReport
 #include <mach/mach_host.h>
 #include <mach/processor_info.h>
 #include <mach/mach_init.h>
@@ -74,6 +74,7 @@ typedef struct {
     double dcsPower;
     double ssdPower;
     double keyboardPower;
+    int displayOn;
     int gpuFreqMHz;
     double gpuActive;
     double aneActive;
@@ -170,8 +171,10 @@ type SocMetrics struct {
 	DCSPower float64 `json:"dcs_power,omitempty"`
 	// SSDPower is the internal SSD and KeyboardPower the keyboard backlight,
 	// both from SMC rails; 0 where the keys are absent.
-	SSDPower        float64 `json:"ssd_power,omitempty"`
-	KeyboardPower   float64 `json:"keyboard_power,omitempty"`
+	SSDPower      float64 `json:"ssd_power,omitempty"`
+	KeyboardPower float64 `json:"keyboard_power,omitempty"`
+	// DisplayOn is whether the built-in display is lit.
+	DisplayOn       bool    `json:"display_on,omitempty"`
 	TotalPower      float64 `json:"total_power"`
 	GPUFreqMHz      int32   `json:"gpu_freq_mhz"`
 	GPUActive       float64 `json:"gpu_active"`
@@ -326,6 +329,7 @@ func sampleSocMetrics(durationMs int) SocMetrics {
 		DCSPower:         float64(pm.dcsPower),
 		SSDPower:         float64(pm.ssdPower),
 		KeyboardPower:    float64(pm.keyboardPower),
+		DisplayOn:        pm.displayOn != 0,
 		TotalPower:       float64(pm.cpuPower) + float64(pm.gpuPower) + float64(pm.anePower) + float64(pm.dramPower) + float64(pm.gpuSramPower),
 		GPUFreqMHz:       int32(pm.gpuFreqMHz),
 		GPUActive:        float64(pm.gpuActive),
