@@ -875,6 +875,30 @@ static double readDisplayBacklightPower(io_connect_t conn) {
   return (w > 0 && w <= kMaxPlausiblePowerWatts) ? w : 0;
 }
 
+// Two more SMC power keys told apart on an M5 Max MacBook Pro by moving one
+// thing at a time:
+//   PN00  the SSD. 0.34 W idle, 0.33 W with two cores busy and the disk
+//         quiet, 2.85 W while 3 GB files were written and read back.
+//   P5SR  the rail the keyboard backlight is on. 0.06 W with the backlight
+//         off, 0.37 W at half and 0.57 W at full brightness, following each
+//         of eight switches. The 0.06 W is something else on the rail and is
+//         taken off, so the figure is the backlight's.
+// Both read 0 where the key is absent.
+static const double kKeyboardRailIdleWatts = 0.06;
+
+static double readOptionalSMCPower(io_connect_t conn, const char *key,
+                                   int slot) {
+  static int present[2] = {-1, -1};
+  if (present[slot] < 0) {
+    SMCKeyData_t val;
+    present[slot] = SMCReadKey(conn, key, &val) == kIOReturnSuccess ? 1 : 0;
+  }
+  if (!present[slot])
+    return 0;
+  double w = SMCGetFloatValue(conn, key);
+  return (w > 0 && w <= kMaxPlausiblePowerWatts) ? w : 0;
+}
+
 // DRAM power from SMC "PZD1", "PZD2", ... (one per die), for when the
 // Energy Model DRAM counters are gated (macOS 27). On an M5 Max, PZD1 rose
 // from 1.8 W to 5.9 / 8.0 / 12.8 / 14.0 W with 1 / 2 / 4 / 8 memory-streaming
@@ -1261,7 +1285,8 @@ static CFMutableDictionaryRef copyChannelsWithCLPC(CFDictionaryRef channels,
       const char *name;
     } reports[] = {{CLPC_COUNTER_CPU, CLPC_CPU_ENERGY_NAME},
                    {CLPC_COUNTER_ANE, CLPC_ANE_ENERGY_NAME},
-                   {CLPC_COUNTER_CHIP, CLPC_CHIP_ENERGY_NAME}};
+                   {CLPC_COUNTER_CHIP, CLPC_CHIP_ENERGY_NAME},
+                   {CLPC_COUNTER_DCS, CLPC_DCS_ENERGY_NAME}};
     for (size_t r = 0; r < sizeof(reports) / sizeof(reports[0]); r++) {
       uint64_t reportID =
           clpcEnergyReportID(bundle, osMajor, reports[r].counter);
@@ -1882,6 +1907,9 @@ typedef struct {
   double systemPower;
   double chipPower;
   double displayPower;
+  double dcsPower;
+  double ssdPower;
+  double keyboardPower;
   int gpuFreqMHz;
   double gpuActive;
   double aneActive;
@@ -3624,6 +3652,7 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   double clpcCpuW = 0;
   double clpcAneW = 0;
   double clpcChipW = 0;
+  double clpcDcsW = 0;
   // Per-block vs aggregate buckets for GPU/ANE/DRAM energy (mirrors the CPU
   // naming-generation buckets): if an OS ever exposes a legacy per-block
   // channel set AND a newer aggregate alias simultaneously, summing both
@@ -3682,6 +3711,10 @@ PowerMetrics samplePowerMetrics(int durationMs) {
                           sampleDurationMs);
       if (w > clpcChipW)
         clpcChipW = w;
+      w = clpcEnergyWatts(item, grp, chn, CLPC_DCS_ENERGY_NAME,
+                          sampleDurationMs);
+      if (w > clpcDcsW)
+        clpcDcsW = w;
       continue;
     }
 
@@ -4203,6 +4236,10 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   // that have no counter of their own. 0 where the report is not known.
   if (clpcChipW > 0 && clpcChipW < kMaxPlausiblePowerWatts)
     metrics.chipPower = clpcChipW;
+  // The memory controller. Kept apart from dramPower, which is the memory
+  // itself and has sources of its own.
+  if (clpcDcsW > 0 && clpcDcsW < kMaxPlausiblePowerWatts)
+    metrics.dcsPower = clpcDcsW;
   metrics.dramPower += (dramBlockEnergyW > 0) ? dramBlockEnergyW : dramNamedEnergyW;
   // Same gating as the CPU counters above: latch the SMC DRAM keys on the
   // first sample where the Energy Model reads 0 but SMC shows DRAM power.
@@ -4407,6 +4444,10 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   if (g_smcConn) {
     metrics.systemPower = readSystemPower(g_smcConn);
     metrics.displayPower = readDisplayBacklightPower(g_smcConn);
+    metrics.ssdPower = readOptionalSMCPower(g_smcConn, "PN00", 0);
+    metrics.keyboardPower =
+        MAX(0.0, readOptionalSMCPower(g_smcConn, "P5SR", 1) -
+                     kKeyboardRailIdleWatts);
   }
 
   // Read fan data

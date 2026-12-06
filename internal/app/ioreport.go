@@ -71,6 +71,9 @@ typedef struct {
     double systemPower;
     double chipPower;
     double displayPower;
+    double dcsPower;
+    double ssdPower;
+    double keyboardPower;
     int gpuFreqMHz;
     double gpuActive;
     double aneActive;
@@ -163,7 +166,13 @@ type SocMetrics struct {
 	// that report is not known.
 	ChipPower float64 `json:"chip_power,omitempty"`
 	// DisplayPower is the built-in display's backlight; 0 without one.
-	DisplayPower    float64 `json:"display_power,omitempty"`
+	DisplayPower float64 `json:"display_power,omitempty"`
+	// DCSPower is the memory controller, apart from the memory itself.
+	DCSPower float64 `json:"dcs_power,omitempty"`
+	// SSDPower is the internal SSD and KeyboardPower the keyboard backlight,
+	// both from SMC rails; 0 where the keys are absent.
+	SSDPower        float64 `json:"ssd_power,omitempty"`
+	KeyboardPower   float64 `json:"keyboard_power,omitempty"`
 	TotalPower      float64 `json:"total_power"`
 	GPUFreqMHz      int32   `json:"gpu_freq_mhz"`
 	GPUActive       float64 `json:"gpu_active"`
@@ -325,6 +334,9 @@ func sampleSocMetrics(durationMs int) SocMetrics {
 		SystemPower:      float64(pm.systemPower),
 		ChipPower:        float64(pm.chipPower),
 		DisplayPower:     float64(pm.displayPower),
+		DCSPower:         float64(pm.dcsPower),
+		SSDPower:         float64(pm.ssdPower),
+		KeyboardPower:    float64(pm.keyboardPower),
 		TotalPower:       float64(pm.cpuPower) + float64(pm.gpuPower) + float64(pm.anePower) + float64(pm.dramPower) + float64(pm.gpuSramPower),
 		GPUFreqMHz:       int32(pm.gpuFreqMHz),
 		GPUActive:        float64(pm.gpuActive),
