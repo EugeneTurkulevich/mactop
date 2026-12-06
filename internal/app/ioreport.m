@@ -870,6 +870,100 @@ static int builtinDisplayIsOn(void) {
   return 0;
 }
 
+// The share of the time the Wi-Fi radio was not in power save, 0..1; below
+// zero when the radio is off, there is none, or it is not known yet. The
+// driver's "WLAN Power" reports give the time spent asleep ("PM Associated
+// Dur" and "PM Unassociated Dur", in ms): about half of an idle connection,
+// none of one that carries traffic.
+// The driver moves its counters once in about five seconds, so the share is
+// worked out from one such step to the next and held in between. A radio
+// that is switched off stops moving them altogether, which is how it is
+// told from one kept awake by traffic: that one still counts what it sends
+// and receives.
+// It has a subscription of its own, a handful of channels that take about
+// 2.6 ms to read; reading them every second did not keep the radio awake.
+static const double kWifiCountersStaleSeconds = 12.0;
+
+static double readWifiAwakeShare(void) {
+  static IOReportSubscriptionRef sub = NULL;
+  static CFMutableDictionaryRef channels = NULL;
+  static CFDictionaryRef prev = NULL;
+  static uint64_t stepNs = 0;
+  static double held = -1;
+  static int failed = 0;
+  if (failed)
+    return -1;
+  if (sub == NULL) {
+    CFDictionaryRef pm = IOReportCopyChannelsInGroup(
+        CFSTR("WLAN Power"), CFSTR("PM Awake"), 0, 0, 0);
+    CFDictionaryRef phy = IOReportCopyChannelsInGroup(
+        CFSTR("WLAN Power"), CFSTR("Phy Activity"), 0, 0, 0);
+    CFMutableDictionaryRef wanted =
+        pm ? CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, pm) : NULL;
+    if (wanted != NULL && phy != NULL)
+      IOReportMergeChannels(wanted, phy, NULL);
+    if (pm != NULL)
+      CFRelease(pm);
+    if (phy != NULL)
+      CFRelease(phy);
+    if (wanted != NULL) {
+      sub = IOReportCreateSubscription(NULL, wanted, &channels, 0, NULL);
+      CFRelease(wanted);
+    }
+    if (sub == NULL || channels == NULL) {
+      failed = 1;
+      return -1;
+    }
+  }
+  static mach_timebase_info_data_t tb = {0, 0};
+  if (tb.denom == 0)
+    mach_timebase_info(&tb);
+  CFDictionaryRef cur = IOReportCreateSamples(sub, channels, NULL);
+  uint64_t nowNs = mach_absolute_time() * tb.numer / tb.denom;
+  if (cur == NULL)
+    return -1;
+  if (prev != NULL) {
+    CFDictionaryRef delta = IOReportCreateSamplesDelta(prev, cur, NULL);
+    CFArrayRef items =
+        delta ? CFDictionaryGetValue(delta, CFSTR("IOReportChannels")) : NULL;
+    int64_t asleepMs = 0, activeUs = 0;
+    for (CFIndex i = 0; items != NULL && i < CFArrayGetCount(items); i++) {
+      CFDictionaryRef item = CFArrayGetValueAtIndex(items, i);
+      CFStringRef nameRef = IOReportChannelGetChannelName(item);
+      char name[48] = {0};
+      if (nameRef == NULL ||
+          !CFStringGetCString(nameRef, name, sizeof(name),
+                              kCFStringEncodingUTF8))
+        continue;
+      int64_t v = IOReportSimpleGetIntegerValue(item, 0);
+      if (v <= 0)
+        continue;
+      if (strncmp(name, "PM ", 3) == 0)
+        asleepMs += v;
+      else if (strcmp(name, "Radio Tx Dur") == 0 ||
+               strcmp(name, "Radio Rx Dur") == 0)
+        activeUs += v;
+    }
+    if (delta != NULL)
+      CFRelease(delta);
+    if (asleepMs > 0 || activeUs > 0) {
+      // The first step seen has no beginning to measure from.
+      if (stepNs != 0 && nowNs > stepNs) {
+        double elapsedMs = (double)(nowNs - stepNs) / 1e6;
+        held = MIN(1.0, MAX(0.0, 1.0 - (double)asleepMs / elapsedMs));
+      }
+      stepNs = nowNs;
+    } else if (stepNs != 0 &&
+               (double)(nowNs - stepNs) / 1e9 > kWifiCountersStaleSeconds) {
+      held = -1;
+      stepNs = 0;
+    }
+    CFRelease(prev);
+  }
+  prev = cur;
+  return held;
+}
+
 // Two more SMC power keys told apart on an M5 Max MacBook Pro by moving one
 // thing at a time:
 //   PN00  the SSD. 0.34 W idle, 0.33 W with two cores busy and the disk
@@ -1906,6 +2000,7 @@ typedef struct {
   double ssdPower;
   double keyboardPower;
   int displayOn;
+  double wifiAwake;
   int gpuFreqMHz;
   double gpuActive;
   double aneActive;
@@ -4433,6 +4528,7 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   }
 
   metrics.displayOn = builtinDisplayIsOn();
+  metrics.wifiAwake = readWifiAwakeShare();
 
   // Read fan data
   metrics.fanCount = readFanInfo(metrics.fans, 8);

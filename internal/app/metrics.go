@@ -173,6 +173,8 @@ func cpuMetricsFromSoc(m SocMetrics, coreUsages []float64, avgUsage float64, thr
 		SSDW:             plausiblePowerW(m.SSDPower),
 		KeyboardW:        plausiblePowerW(m.KeyboardPower),
 		DisplayOtherW:    estimateDisplayOtherPower(m.DisplayOn),
+		WiFiW:            estimateWiFiPower(m.WiFiAwake),
+		WiFiOn:           m.WiFiAwake >= 0,
 		PackageW:         m.TotalPower,
 		Throttled:        throttled,
 		CPUTemp:          float64(m.CPUTemp),
