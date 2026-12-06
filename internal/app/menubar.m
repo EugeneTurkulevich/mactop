@@ -513,8 +513,10 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @interface MactopMetricView : NSView
 @property(strong, nonatomic) NSTextField *labelField;
 @property(strong, nonatomic) NSTextField *valueField;
+@property(strong, nonatomic) NSBox *rule;
 - (void)refreshColors;
 - (void)setRowWidth:(CGFloat)width;
+- (void)showRuleAbove;
 @end
 @implementation MactopMetricView
 - (instancetype)initWithLabel:(NSString *)lbl value:(NSString *)val {
@@ -557,6 +559,16 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
   _valueField.stringValue = val;
   [self layoutFields];
 }
+// A hairline along the row's top edge: the row under it is the sum of the
+// rows over it. It is part of the row, so the column is no taller for it.
+- (void)showRuleAbove {
+  if (_rule)
+    return;
+  _rule = [[NSBox alloc] initWithFrame:NSZeroRect];
+  _rule.boxType = NSBoxSeparator;
+  [self addSubview:_rule];
+  [self layoutFields];
+}
 - (void)setRowWidth:(CGFloat)width {
   [self setFrameSize:NSMakeSize(width, kPanelRowH)];
   _labelField.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -573,6 +585,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
     labelW = inner * 0.6;
   _labelField.frame = NSMakeRect(kPanelRowInset, 0, labelW, h);
   _valueField.frame = NSMakeRect(kPanelRowInset + labelW, 0, inner - labelW, h);
+  _rule.frame = NSMakeRect(kPanelRowInset, h - 1, inner, 1);
 }
 - (void)refreshColors {
   _labelField.textColor = labelDimColor();
@@ -3552,6 +3565,7 @@ static void buildMenu(void) {
     g_delegate.powerFansItem = makeMetricItem(panelFansLabel(), dash);
     g_delegate.powerFansItem.hidden = YES;
     g_delegate.powerTotalItem = makeMetricItem(localize(@"Menu_Total"), dash);
+    [(MactopMetricView *)g_delegate.powerTotalItem.view showRuleAbove];
     g_delegate.powerPackageItem =
         makeMetricItem(localize(@"Menu_System"), dash);
     g_delegate.powerCpuItem = makeMetricItem(withColon(@"Menu_CPU"), dash);
@@ -3713,13 +3727,14 @@ static void buildMenu(void) {
       ],
       @[
         @[
-          powerHeader, g_delegate.powerTotalItem, g_delegate.powerCpuItem,
-          g_delegate.powerGpuItem, g_delegate.powerAneItem,
-          g_delegate.powerDramItem, g_delegate.powerChipRestItem,
-          g_delegate.powerDisplayItem, g_delegate.powerDisplayOtherItem,
-          g_delegate.powerKeyboardItem,
+          // The parts first, System last among them as what is left over,
+          // then, under a rule, their sum and what feeds it.
+          powerHeader, g_delegate.powerCpuItem, g_delegate.powerGpuItem,
+          g_delegate.powerAneItem, g_delegate.powerDramItem,
+          g_delegate.powerChipRestItem, g_delegate.powerDisplayItem,
+          g_delegate.powerDisplayOtherItem, g_delegate.powerKeyboardItem,
           g_delegate.powerSsdItem, g_delegate.powerFansItem,
-          g_delegate.powerPackageItem,
+          g_delegate.powerPackageItem, g_delegate.powerTotalItem,
           g_delegate.powerBatteryItem, g_delegate.powerAdapterItem
         ],
         // The fans' two or three rows are what evens the columns out: under
