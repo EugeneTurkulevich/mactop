@@ -3694,6 +3694,12 @@ static void buildMenu(void) {
         @[
           g_delegate.fanHeaderItem, g_delegate.fan0Item, g_delegate.fan1Item,
           g_delegate.fan2Item, g_delegate.fan3Item
+        ],
+        // The power section fills the third column by itself, so the disk
+        // goes under the shortest one.
+        @[
+          diskHeader, g_delegate.diskItem, g_delegate.diskWriteItem,
+          g_delegate.diskFreeItem
         ]
       ],
       @[
@@ -3706,8 +3712,8 @@ static void buildMenu(void) {
           g_delegate.memPressureItem, g_delegate.dramBwItem
         ],
         @[
-          diskHeader, g_delegate.diskItem, g_delegate.diskWriteItem,
-          g_delegate.diskFreeItem
+          netHeader, g_delegate.netItem, g_delegate.netOutItem,
+          g_delegate.netLinkItem, g_delegate.rdmaItem
         ]
       ],
       @[
@@ -3719,10 +3725,6 @@ static void buildMenu(void) {
           g_delegate.powerSsdItem, g_delegate.powerFansItem,
           g_delegate.powerPackageItem,
           g_delegate.powerBatteryItem, g_delegate.powerAdapterItem
-        ],
-        @[
-          netHeader, g_delegate.netItem, g_delegate.netOutItem,
-          g_delegate.netLinkItem, g_delegate.rdmaItem
         ]
       ]
     ];
@@ -4571,12 +4573,16 @@ static void updateFanOverlay(void) {
     }
     // The one row that is not a reading: no sensor has the fans, so their
     // power is worked out from their speed, and marked as about that much.
-    self.powerFansItem.hidden = pw.fans < 0.02;
-    if (pw.fans >= 0.02) {
+    // Shown on any machine that has fans, at 0 while they are still, so the
+    // section does not change height when they start.
+    self.powerFansItem.hidden = metrics.fan_count == 0;
+    if (metrics.fan_count > 0) {
       v = (MactopMetricView *)self.powerFansItem.view;
       [v setTwoToneLabel:panelFansLabel()
-                   value:[@"\u2248 " stringByAppendingString:
-                                         panelWatts(pw.fans)]];
+                   value:pw.fans >= 0.0005
+                             ? [@"\u2248 " stringByAppendingString:
+                                               panelWatts(pw.fans)]
+                             : panelWatts(0)];
     }
     self.powerSsdItem.hidden = pw.ssd <= 0;
     if (pw.ssd > 0) {
