@@ -3711,24 +3711,14 @@ static void buildMenu(void) {
         });
 
     g_panelColumns = @[
+      // What works and how hard: the processor, the graphics, the memory,
+      // and the fans that answer for it.
       @[
         @[
           cpuHeader, g_delegate.cpuUsageItem,
           g_delegate.cpuEClusterItem, g_delegate.cpuPClusterItem,
           g_delegate.cpuSClusterItem
         ],
-        @[
-          g_delegate.thermalHeaderItem, g_delegate.tempCpuItem,
-          g_delegate.tempEItem, g_delegate.tempPItem, g_delegate.tempSItem,
-          g_delegate.tempGpuItem, g_delegate.tempSsdItem,
-          g_delegate.tempDisplayItem
-        ],
-        @[
-          diskHeader, g_delegate.diskItem, g_delegate.diskWriteItem,
-          g_delegate.diskFreeItem
-        ]
-      ],
-      @[
         @[
           gpuHeader, g_delegate.gpuUsageItem, g_delegate.gpuEffectiveItem,
           g_delegate.gpuTflopsItem
@@ -3738,14 +3728,25 @@ static void buildMenu(void) {
           g_delegate.memPressureItem, g_delegate.dramBwItem
         ],
         @[
-          netHeader, g_delegate.netItem, g_delegate.netOutItem,
-          g_delegate.netLinkItem, g_delegate.rdmaItem
-        ],
-        // The fans go under the network: the power section, with a row for
-        // every part, is the tallest of the three columns on its own.
-        @[
           g_delegate.fanHeaderItem, g_delegate.fan0Item, g_delegate.fan1Item,
           g_delegate.fan2Item, g_delegate.fan3Item
+        ]
+      ],
+      // The temperatures, and what goes in and out.
+      @[
+        @[
+          g_delegate.thermalHeaderItem, g_delegate.tempCpuItem,
+          g_delegate.tempEItem, g_delegate.tempPItem, g_delegate.tempSItem,
+          g_delegate.tempGpuItem, g_delegate.tempSsdItem,
+          g_delegate.tempDisplayItem
+        ],
+        @[
+          diskHeader, g_delegate.diskItem, g_delegate.diskWriteItem,
+          g_delegate.diskFreeItem
+        ],
+        @[
+          netHeader, g_delegate.netItem, g_delegate.netOutItem,
+          g_delegate.netLinkItem, g_delegate.rdmaItem
         ]
       ],
       @[
