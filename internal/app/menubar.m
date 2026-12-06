@@ -4124,6 +4124,22 @@ static CALayer *g_fanLayer = nil;
 static NSString *g_fanLayerKey = nil;
 static NSString *const kFanSpinKey = @"spin";
 
+static void updateFanOverlay(void);
+
+// The view the fan layer sits in. The menu bar retints a template image the
+// moment its appearance changes, between desktops with a light and a dark
+// wallpaper for one, but knows nothing of the layer: left to the next
+// sample, the fan stayed in the old colour for up to a second beside icons
+// that had already turned. So the view redraws it as the change arrives.
+@interface MactopFanOverlayView : NSView
+@end
+@implementation MactopFanOverlayView
+- (void)viewDidChangeEffectiveAppearance {
+  [super viewDidChangeEffectiveAppearance];
+  updateFanOverlay();
+}
+@end
+
 // The fan symbol as layer contents. A template status item is tinted by the
 // menu bar, which a layer over it is not, so the symbol is drawn in the
 // colour the menu bar's appearance gives its text.
@@ -4166,7 +4182,7 @@ static void updateFanOverlay(void) {
     return;
   }
   if (!g_fanOverlay) {
-    g_fanOverlay = [[NSView alloc] initWithFrame:NSZeroRect];
+    g_fanOverlay = [[MactopFanOverlayView alloc] initWithFrame:NSZeroRect];
     // A layer-hosting view: the layer is set before wantsLayer, so AppKit
     // leaves the geometry of what is in it alone.
     g_fanOverlay.layer = [CALayer layer];
