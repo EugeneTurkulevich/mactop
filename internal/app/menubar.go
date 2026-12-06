@@ -63,6 +63,7 @@ typedef struct {
     double mem_pressure_percent;
     char mem_pressure_state[24];
     double chip_watts;
+    double display_watts;
     int on_battery;
     int battery_present;
     double battery_watts;
@@ -674,6 +675,7 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	cm.package_watts = C.double(p.CPUMetrics.SystemW)
 	cm.total_watts = C.double(p.CPUMetrics.PackageW)
 	cm.chip_watts = C.double(p.CPUMetrics.ChipW)
+	cm.display_watts = C.double(p.CPUMetrics.DisplayW)
 	cm.on_battery = C.int(boolToInt(&p.Slow.OnBattery, 0))
 
 	cm.gpu_freq_mhz = C.int(p.GPUMetrics.FreqMHz)

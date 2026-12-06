@@ -26,7 +26,10 @@ type CPUMetrics struct {
 	ANEW, CPUW, GPUW, DRAMW, GPUSRAMW, PackageW, SystemW             float64
 	// ChipW is the whole chip (CPU, GPU, ANE and the blocks that have no
 	// counter of their own); 0 when unknown.
-	ChipW            float64
+	ChipW float64
+	// DisplayW is the backlight of the built-in display, a part of the total;
+	// 0 without one.
+	DisplayW         float64
 	ANEActive        float64
 	ANEPowered       bool // ANEActive is binary power-domain state (M5 Max non-root), not a true %
 	ANEExclave       bool // exclave ANE (M5/M5 Max): show binary ON/idle, never a %
