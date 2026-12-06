@@ -71,6 +71,7 @@ typedef struct {
     double systemPower;
     double chipPower;
     double displayPower;
+    double dcsPower;
     int gpuFreqMHz;
     double gpuActive;
     double aneActive;
@@ -162,7 +163,9 @@ type SocMetrics struct {
 	// that report is not known.
 	ChipPower float64 `json:"chip_power,omitempty"`
 	// DisplayPower is the built-in display's backlight; 0 without one.
-	DisplayPower    float64 `json:"display_power,omitempty"`
+	DisplayPower float64 `json:"display_power,omitempty"`
+	// DCSPower is the memory controller, apart from the memory itself.
+	DCSPower        float64 `json:"dcs_power,omitempty"`
 	TotalPower      float64 `json:"total_power"`
 	GPUFreqMHz      int32   `json:"gpu_freq_mhz"`
 	GPUActive       float64 `json:"gpu_active"`
@@ -314,6 +317,7 @@ func sampleSocMetrics(durationMs int) SocMetrics {
 		SystemPower:      float64(pm.systemPower),
 		ChipPower:        float64(pm.chipPower),
 		DisplayPower:     float64(pm.displayPower),
+		DCSPower:         float64(pm.dcsPower),
 		TotalPower:       float64(pm.cpuPower) + float64(pm.gpuPower) + float64(pm.anePower) + float64(pm.dramPower) + float64(pm.gpuSramPower),
 		GPUFreqMHz:       int32(pm.gpuFreqMHz),
 		GPUActive:        float64(pm.gpuActive),

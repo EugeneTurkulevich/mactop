@@ -1240,7 +1240,8 @@ static CFMutableDictionaryRef copyChannelsWithCLPC(CFDictionaryRef channels,
       const char *name;
     } reports[] = {{CLPC_COUNTER_CPU, CLPC_CPU_ENERGY_NAME},
                    {CLPC_COUNTER_ANE, CLPC_ANE_ENERGY_NAME},
-                   {CLPC_COUNTER_CHIP, CLPC_CHIP_ENERGY_NAME}};
+                   {CLPC_COUNTER_CHIP, CLPC_CHIP_ENERGY_NAME},
+                   {CLPC_COUNTER_DCS, CLPC_DCS_ENERGY_NAME}};
     for (size_t r = 0; r < sizeof(reports) / sizeof(reports[0]); r++) {
       uint64_t reportID =
           clpcEnergyReportID(bundle, osMajor, reports[r].counter);
@@ -1861,6 +1862,7 @@ typedef struct {
   double systemPower;
   double chipPower;
   double displayPower;
+  double dcsPower;
   int gpuFreqMHz;
   double gpuActive;
   double aneActive;
@@ -3589,6 +3591,7 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   double clpcCpuW = 0;
   double clpcAneW = 0;
   double clpcChipW = 0;
+  double clpcDcsW = 0;
   // Per-block vs aggregate buckets for GPU/ANE/DRAM energy (mirrors the CPU
   // naming-generation buckets): if an OS ever exposes a legacy per-block
   // channel set AND a newer aggregate alias simultaneously, summing both
@@ -3647,6 +3650,10 @@ PowerMetrics samplePowerMetrics(int durationMs) {
                           sampleDurationMs);
       if (w > clpcChipW)
         clpcChipW = w;
+      w = clpcEnergyWatts(item, grp, chn, CLPC_DCS_ENERGY_NAME,
+                          sampleDurationMs);
+      if (w > clpcDcsW)
+        clpcDcsW = w;
       continue;
     }
 
@@ -4168,6 +4175,10 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   // that have no counter of their own. 0 where the report is not known.
   if (clpcChipW > 0 && clpcChipW < kMaxPlausiblePowerWatts)
     metrics.chipPower = clpcChipW;
+  // The memory controller. Kept apart from dramPower, which is the memory
+  // itself and has sources of its own.
+  if (clpcDcsW > 0 && clpcDcsW < kMaxPlausiblePowerWatts)
+    metrics.dcsPower = clpcDcsW;
   metrics.dramPower += (dramBlockEnergyW > 0) ? dramBlockEnergyW : dramNamedEnergyW;
   // Same gating as the CPU counters above: latch the SMC DRAM keys on the
   // first sample where the Energy Model reads 0 but SMC shows DRAM power.
