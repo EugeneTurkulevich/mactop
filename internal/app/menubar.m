@@ -75,7 +75,6 @@ typedef struct {
   double keyboard_watts;
   double display_other_watts;
   double wifi_watts;
-  int wifi_on;
   double fan_watts;
   int on_battery;
   int battery_present;
@@ -4612,55 +4611,38 @@ static void updateFanOverlay(void) {
       [v setTwoToneLabel:localize(@"Menu_SoCOther")
                    value:panelWatts(pw.chipRest)];
     }
-    self.powerDisplayItem.hidden = pw.display <= 0;
-    if (pw.display > 0) {
-      v = (MactopMetricView *)self.powerDisplayItem.view;
-      // "LED": it is the backlight alone, not the panel's electronics.
-      [v setTwoToneLabel:[NSString stringWithFormat:@"%@ LED:", localize(@"TempCategory_Display")]
-                   value:panelWatts(pw.display)];
-    }
-    // An estimate like the fans' row below, and marked the same way. It
-    // comes and goes with the display.
-    self.powerDisplayOtherItem.hidden = pw.displayOther < 0.0005;
-    if (pw.displayOther >= 0.0005) {
-      v = (MactopMetricView *)self.powerDisplayOtherItem.view;
-      [v setTwoToneLabel:panelDisplayOtherLabel()
-                   value:[@"\u2248 " stringByAppendingString:
-                                         panelWatts(pw.displayOther)]];
-    }
-    // The keyboard's row comes and goes with its backlight.
-    self.powerKeyboardItem.hidden = pw.keyboard < 0.02;
-    if (pw.keyboard >= 0.02) {
-      v = (MactopMetricView *)self.powerKeyboardItem.view;
-      [v setTwoToneLabel:[NSString stringWithFormat:@"%@ LED:", localize(@"Menu_Keyboard")]
-                   value:panelWatts(pw.keyboard)];
-    }
-    // The one row that is not a reading: no sensor has the fans, so their
-    // power is worked out from their speed, and marked as about that much.
-    // Shown on any machine that has fans, at 0 while they are still, so the
-    // section does not change height when they start.
+    // The rows below stay whatever they read, at 0 when there is nothing to
+    // show: a section that changes height as a backlight or the radio goes
+    // off makes every row under it jump. Three of them are not readings but
+    // estimates (see display_power.go, fan_power.go, wifi_power.go), and are
+    // marked as about that much.
+    NSString *(^about)(double) = ^NSString *(double w) {
+      return w >= 0.0005 ? [@"\u2248 " stringByAppendingString:panelWatts(w)]
+                         : panelWatts(0);
+    };
+    self.powerDisplayItem.hidden = NO;
+    v = (MactopMetricView *)self.powerDisplayItem.view;
+    // "LED": it is the backlight alone, not the panel's electronics.
+    [v setTwoToneLabel:[NSString stringWithFormat:@"%@ LED:", localize(@"TempCategory_Display")]
+                 value:panelWatts(pw.display)];
+    self.powerDisplayOtherItem.hidden = NO;
+    v = (MactopMetricView *)self.powerDisplayOtherItem.view;
+    [v setTwoToneLabel:panelDisplayOtherLabel() value:about(pw.displayOther)];
+    self.powerKeyboardItem.hidden = NO;
+    v = (MactopMetricView *)self.powerKeyboardItem.view;
+    [v setTwoToneLabel:[NSString stringWithFormat:@"%@ LED:", localize(@"Menu_Keyboard")]
+                 value:panelWatts(pw.keyboard)];
+    self.powerSsdItem.hidden = NO;
+    v = (MactopMetricView *)self.powerSsdItem.view;
+    [v setTwoToneLabel:@"SSD:" value:panelWatts(pw.ssd)];
+    self.powerWifiItem.hidden = NO;
+    v = (MactopMetricView *)self.powerWifiItem.view;
+    [v setTwoToneLabel:@"Wi-Fi:" value:about(pw.wifi)];
+    // No sensor has the fans, so a machine without any has no row for them.
     self.powerFansItem.hidden = metrics.fan_count == 0;
     if (metrics.fan_count > 0) {
       v = (MactopMetricView *)self.powerFansItem.view;
-      [v setTwoToneLabel:panelFansLabel()
-                   value:pw.fans >= 0.0005
-                             ? [@"\u2248 " stringByAppendingString:
-                                               panelWatts(pw.fans)]
-                             : panelWatts(0)];
-    }
-    // An estimate too. The row stays while the radio is on, whatever it
-    // reads, so the section does not change height as the radio dozes.
-    self.powerWifiItem.hidden = metrics.wifi_on == 0;
-    if (metrics.wifi_on != 0) {
-      v = (MactopMetricView *)self.powerWifiItem.view;
-      [v setTwoToneLabel:@"Wi-Fi:"
-                   value:[@"\u2248 " stringByAppendingString:
-                                         panelWatts(pw.wifi)]];
-    }
-    self.powerSsdItem.hidden = pw.ssd <= 0;
-    if (pw.ssd > 0) {
-      v = (MactopMetricView *)self.powerSsdItem.view;
-      [v setTwoToneLabel:@"SSD:" value:panelWatts(pw.ssd)];
+      [v setTwoToneLabel:panelFansLabel() value:about(pw.fans)];
     }
     v = (MactopMetricView *)self.powerPackageItem.view;
     [v setTwoToneLabel:localize(@"Menu_System")
@@ -4677,9 +4659,8 @@ static void updateFanOverlay(void) {
                    value:[sign stringByAppendingString:panelWatts(fabs(bw))]];
     }
 
-    // What the adapter gives, out of what it can. Sent only while that is
-    // not simply the System figure above: while the battery charges, or
-    // makes up for an adapter too small for the load.
+    // What the adapter gives, out of what it can. The one row of the
+    // section that comes and goes: there while an adapter is connected.
     self.powerAdapterItem.hidden = !metrics.adapter_shown;
     if (metrics.adapter_shown) {
       v = (MactopMetricView *)self.powerAdapterItem.view;

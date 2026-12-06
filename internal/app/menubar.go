@@ -68,7 +68,6 @@ typedef struct {
     double keyboard_watts;
     double display_other_watts;
     double wifi_watts;
-    int wifi_on;
     double fan_watts;
     int on_battery;
     int battery_present;
@@ -176,8 +175,8 @@ type MenuBarSlowInfo struct {
 	// OnBattery is set while the battery, not an adapter, runs the machine.
 	OnBattery    bool    `json:"on_battery"`
 	BatteryWatts float64 `json:"battery_watts"`
-	// Power coming in from the adapter and its rating, sent as shown only
-	// while the first differs from what the system draws.
+	// Power coming in from the adapter and its rating, shown while one is
+	// connected.
 	AdapterShown      bool    `json:"adapter_shown"`
 	AdapterInWatts    float64 `json:"adapter_in_watts"`
 	AdapterRatedWatts int     `json:"adapter_rated_watts"`
@@ -208,7 +207,7 @@ func currentMenuBarSlowInfo() MenuBarSlowInfo {
 		info.OnBattery = !bat.OnACPower
 		info.BatteryWatts = bat.PowerWatts
 	}
-	if adapter, ok := GetAdapterPower(); ok && adapterWorthShowing(adapter, info.BatteryWatts) {
+	if adapter, ok := GetAdapterPower(); ok && adapter.Connected {
 		info.AdapterShown = true
 		info.AdapterInWatts = adapter.InWatts
 		info.AdapterRatedWatts = adapter.RatedWatts
@@ -688,7 +687,6 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 	cm.keyboard_watts = C.double(p.CPUMetrics.KeyboardW)
 	cm.display_other_watts = C.double(p.CPUMetrics.DisplayOtherW)
 	cm.wifi_watts = C.double(p.CPUMetrics.WiFiW)
-	cm.wifi_on = C.int(boolToInt(&p.CPUMetrics.WiFiOn, 0))
 	cm.fan_watts = C.double(estimateFanPower(p.CPUMetrics.Fans))
 	cm.on_battery = C.int(boolToInt(&p.Slow.OnBattery, 0))
 
