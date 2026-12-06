@@ -2695,38 +2695,36 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
 }
 
 // The CPU cluster graphs: they share one row of their own, as wide as the
-// panel, split between the clusters the chip has, and one scale, drawn once
-// at the right end of the row.
+// panel, split between the clusters the chip has. With two clusters they
+// line up with the two columns of graphs below.
 static NSArray<MactopRow *> *g_panelCpuSparks = nil;
+static NSUInteger panelCpuSparkCount(void);
 
 // One CPU cluster: its usage - effective or plain, as the option says - and
 // its clock. The title names the CPU: the graphs sit among those of the GPU
-// and the rest, where a bare cluster name does not say whose it is. The cluster graphs share a scale: every clock is plotted
-// against the top frequency of the fastest cluster, so the lines compare
-// across graphs, and only the last graph in the row draws the axis and the
-// legend.
+// and the rest, where a bare cluster name does not say whose it is. Each
+// graph has its own legend and its own scale, the clock against the top
+// frequency of its cluster: one scale at the end of the row, for all of
+// them, had to be looked for and read across.
 static void drawClusterHistory(MactopChartView *view, NSSize size, int cluster,
                                NSString *titleKey) {
   BOOL effective = g_config.show_effective != 0;
-  double topMHz = 0;
-  for (int c = 0; c < ClusterCount; c++)
-    topMHz = MAX(topMHz, g_clusterMaxMHz[c]);
+  double topMHz = g_clusterMaxMHz[cluster];
   BOOL clock = topMHz > 0;
   chart_scale_t scale = clock ? chartPercentWithClock(topMHz) : kChartPercent;
-  MactopRow *last = nil;
-  for (MactopRow *item in g_panelCpuSparks) {
-    if (!item.hidden)
-      last = item;
+  // Three graphs in the row are a third narrower than the rest; the title
+  // is cut to the cluster's letter to leave the legend its room.
+  NSString *name = chartTitle(titleKey).localizedUppercaseString;
+  if (panelCpuSparkCount() > 2) {
+    static NSString *const letters[] = {@"E", @"P", @"S"};
+    name = letters[cluster];
   }
-  scale.bare = last.view != view;
   drawHistory(view, size,
               (effective ? SeriesClusterEffective : SeriesClusterPlain) +
                   cluster,
               clock ? SeriesClusterFreq + cluster : kNoSeries, cpuColor(),
               [NSString
-                  stringWithFormat:@"%@ %@", localize(@"Menu_CPU"),
-                                   chartTitle(titleKey)
-                                       .localizedUppercaseString],
+                  stringWithFormat:@"%@ %@", localize(@"Menu_CPU"), name],
               chartTitle(effective ? @"Menu_Effective" : @"Menu_Usage"),
               chartTitle(@"Menu_Frequency"), scale, nil);
 }
@@ -3324,11 +3322,9 @@ static void layoutPanel(void) {
   g_processView.frame =
       NSMakeRect(kPanelPad + kPanelRowInset, y - sparkRows * sparkH,
                  contentW - 2 * kPanelRowInset, sparkRows * sparkH - 2);
-  // Only the last cluster graph has the axis; it is wider by that much, so
-  // the plots themselves come out equally wide.
-  CGFloat cpuAxisExtra = chartGutterWidth() - kChartBarePadR;
+  // The cluster graphs share the row equally, each with its own axis.
   CGFloat cpuSparkW =
-      floor((contentW - 2 * kPanelRowInset - cpuAxisExtra -
+      floor((contentW - 2 * kPanelRowInset -
              kPanelColGap * ((CGFloat)MAX((NSUInteger)1, cpuSparks) - 1)) /
             (CGFloat)MAX((NSUInteger)1, cpuSparks));
   NSUInteger cpuIndex = 0;
@@ -3337,8 +3333,7 @@ static void layoutPanel(void) {
     spark.hidden = item.hidden || processTab;
     if (item.hidden)
       continue;
-    BOOL last = cpuIndex + 1 == cpuSparks;
-    [spark setCellWidth:cpuSparkW + (last ? cpuAxisExtra : 0)];
+    [spark setCellWidth:cpuSparkW];
     [spark setFrameOrigin:NSMakePoint(kPanelPad + kPanelRowInset +
                                           cpuIndex * (cpuSparkW + kPanelColGap),
                                       y - sparkH)];
