@@ -4198,6 +4198,7 @@ static NSString *g_fanLayerKey = nil;
 static NSString *const kFanSpinKey = @"spin";
 
 static void updateFanOverlay(void);
+static void installAppearanceWatch(void);
 
 // The view the fan layer sits in. The menu bar retints a template image the
 // moment its appearance changes, between desktops with a light and a dark
@@ -4212,6 +4213,28 @@ static void updateFanOverlay(void);
   updateFanOverlay();
 }
 @end
+
+// The same for the image itself. While the memory bar is shown the image is
+// not a template - the bar has a colour - so the menu bar does not retint
+// it: its black or white is drawn in. A view of no size in the button hears
+// of the change as the fan's does, and the image is drawn again at once.
+@interface MactopAppearanceWatchView : NSView
+@end
+@implementation MactopAppearanceWatchView
+- (void)viewDidChangeEffectiveAppearance {
+  [super viewDidChangeEffectiveAppearance];
+  renderStatusImage();
+  updateFanOverlay();
+}
+@end
+static void installAppearanceWatch(void) {
+  static MactopAppearanceWatchView *watch = nil;
+  NSStatusBarButton *button = g_delegate.statusItem.button;
+  if (watch || !button)
+    return;
+  watch = [[MactopAppearanceWatchView alloc] initWithFrame:NSZeroRect];
+  [button addSubview:watch];
+}
 
 // The fan symbol as layer contents. A template status item is tinted by the
 // menu bar, which a layer over it is not, so the symbol is drawn in the
@@ -4461,6 +4484,7 @@ static void updateFanOverlay(void) {
     g_coreClusters[2] = metrics.s_core_count;
     g_statusMetrics = metrics;
     g_haveStatusMetrics = YES;
+    installAppearanceWatch();
     renderStatusImage();
     updateFanOverlay();
 
