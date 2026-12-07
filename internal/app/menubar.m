@@ -197,8 +197,8 @@ typedef enum {
   SeriesPowerTotal,
   SeriesPowerCPU,
   SeriesPowerGPU,
-  SeriesPowerANE,
   SeriesPowerDRAM,
+  SeriesPowerLED,
   SeriesCPUTemp,
   SeriesFanRPM,
   SeriesCount
@@ -517,6 +517,8 @@ static NSColor *graphMemColor(void) {
 static NSColor *graphInColor(void) { return graphColor(0x008A17, 0x0AAC23); }
 static NSColor *graphOutColor(void) { return graphColor(0xEE7FAC, 0xE24D8B); }
 static NSColor *graphHeatColor(void) { return graphColor(0xEC4647, 0xEB6263); }
+// The backlights: the colour of light.
+static NSColor *graphLedColor(void) { return graphColor(0xF2A600, 0xD28E05); }
 static NSColor *graphFanColor(void) { return graphColor(0x257DE0, 0x338CED); }
 static NSColor *headerColor(void) { return menuBarLabelColor(); }
 
@@ -3752,21 +3754,24 @@ static void buildMenu(void) {
         });
     g_delegate.powerSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
-          // Total power is the line; what the CPU, the GPU, the Neural
-          // Engine and the memory take of it is stacked under it, and the
-          // rest of the machine is the gap between the stack and the line.
+          // Total power is the line; what the CPU, the GPU, the memory -
+          // with its controller, as in the row above - and the two
+          // backlights, of the display and of the keyboard, take of it is
+          // stacked under it, and the rest of the machine is the gap between
+          // the stack and the line. The Neural Engine is left out: it takes
+          // nothing most of the time and its layer was a name with no area.
           MactopChartExtras *extras = [[MactopChartExtras alloc] init];
           extras.stackSeries = @[
-            @(SeriesPowerCPU), @(SeriesPowerGPU), @(SeriesPowerANE),
-            @(SeriesPowerDRAM)
+            @(SeriesPowerCPU), @(SeriesPowerGPU), @(SeriesPowerDRAM),
+            @(SeriesPowerLED)
           ];
           extras.stackColors =
 @[
-            graphCpuColor(), graphGpuColor(), graphAneColor(), graphMemColor()
+            graphCpuColor(), graphGpuColor(), graphMemColor(), graphLedColor()
           ];
           extras.stackLegends = @[
             chartTitle(@"Menu_CPU"), chartTitle(@"Menu_GPU"),
-            chartTitle(@"Overlay_ANE"), chartTitle(@"Menu_RAM")
+            chartTitle(@"Overlay_Memory"), @"LED"
           ];
           // The total is ink: the colours are those of its parts.
           drawHistory(view, size, SeriesPowerTotal, kNoSeries, nil, nil,
@@ -4486,8 +4491,8 @@ static void updateFanOverlay(void) {
     sample[SeriesPowerTotal] = metrics.total_watts;
     sample[SeriesPowerCPU] = metrics.cpu_watts;
     sample[SeriesPowerGPU] = metrics.gpu_watts;
-    sample[SeriesPowerANE] = metrics.ane_watts;
     sample[SeriesPowerDRAM] = metrics.dram_watts;
+    sample[SeriesPowerLED] = metrics.display_watts + metrics.keyboard_watts;
     sample[SeriesCPUTemp] = metrics.cpu_temp;
     sample[SeriesFanRPM] = fastestFanRpm(&metrics, 4);
     historyPush(sample);
