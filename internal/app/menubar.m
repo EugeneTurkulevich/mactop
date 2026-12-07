@@ -431,8 +431,8 @@ static NSColor *memoryPressureColor(void) {
     return [NSColor systemYellowColor];
   return useSystemColors() ? [NSColor systemGreenColor] : nil;
 }
-// The GPU bar drawn as an area is coloured too, by where in the bar a point
-// is: see drawAreaGradient.
+// The GPU bar drawn as an area is coloured too, blue to red from left to
+// right: see drawAreaGradient.
 static BOOL statusGpuAreaIsColored(void) {
   return useSystemColors() && g_config.show_gpu && g_config.gpu_area &&
          g_config.show_effective;
@@ -1486,43 +1486,24 @@ static CGFloat percentColumnWidth(CGFloat fontSize) {
          kPercentPadR;
 }
 
-// Fills `area`, the lower left part of `bar`, with a colour for every point
-// of the bar: blue at the bottom left, where the GPU does little at a low
-// clock, red at the top right, where it is full at its top clock; green up
-// the left edge, a high clock with little to do, and violet along the
-// bottom, busy at a low clock. So the colour at the area's corner says where
-// the GPU is, and the area shows the way there from idle. The four corners
-// are blended across the bar in strips half a point wide, each a gradient
-// bottom to top: a pixel on a Retina display.
+// Fills `area`, the lower left part of `bar`, with a colour that runs across
+// the whole bar: blue at its left edge, red at its right, whatever the
+// height. So the colour at the area's right edge says how loaded the GPU
+// is, and the area's height is left to say its clock alone.
 static void drawAreaGradient(NSRect area, NSRect bar) {
-  static const CGFloat corner[4][3] = {
-      {0.16, 0.47, 1.00},  // bottom left: blue
-      {0.66, 0.33, 0.97},  // bottom right: violet
-      {0.19, 0.78, 0.35},  // top left: green
-      {1.00, 0.23, 0.19},  // top right: red
-  };
-  NSColor * (^mix)(int, int, CGFloat) = ^NSColor *(int a, int b, CGFloat k) {
-    return [NSColor
-        colorWithSRGBRed:corner[a][0] + (corner[b][0] - corner[a][0]) * k
-                   green:corner[a][1] + (corner[b][1] - corner[a][1]) * k
-                    blue:corner[a][2] + (corner[b][2] - corner[a][2]) * k
-                   alpha:1.0];
-  };
+  NSGradient *gradient = [[NSGradient alloc]
+      initWithStartingColor:[NSColor colorWithSRGBRed:0.16
+                                                green:0.47
+                                                 blue:1.00
+                                                alpha:1.0]
+                endingColor:[NSColor colorWithSRGBRed:1.00
+                                                green:0.23
+                                                 blue:0.19
+                                                alpha:1.0]];
   [NSGraphicsContext saveGraphicsState];
   NSRectClip(area);
-  const CGFloat step = 0.5;
-  for (CGFloat sx = NSMinX(area); sx < NSMaxX(area); sx += step) {
-    CGFloat k = bar.size.width > 0
-                    ? (sx + step / 2.0 - NSMinX(bar)) / bar.size.width
-                    : 0;
-    k = MIN(MAX(k, 0.0), 1.0);
-    NSGradient *gradient =
-        [[NSGradient alloc] initWithStartingColor:mix(0, 1, k)
-                                      endingColor:mix(2, 3, k)];
-    // Over the whole height of the bar, of which the clip leaves the area.
-    [gradient drawInRect:NSMakeRect(sx, NSMinY(bar), step, bar.size.height)
-                   angle:90];
-  }
+  // Over the whole width of the bar, of which the clip leaves the area.
+  [gradient drawInRect:bar angle:0];
   [NSGraphicsContext restoreGraphicsState];
 }
 
