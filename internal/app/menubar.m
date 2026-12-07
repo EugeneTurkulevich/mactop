@@ -190,6 +190,7 @@ typedef enum {
   SeriesANE,
   SeriesMem,
   SeriesMemBW,
+  SeriesMemPressure,
   SeriesNetIn,
   SeriesNetOut,
   SeriesDiskRead,
@@ -517,6 +518,23 @@ static NSColor *graphMemColor(void) {
 static NSColor *graphInColor(void) { return graphColor(0x008A17, 0x0AAC23); }
 static NSColor *graphOutColor(void) { return graphColor(0xEE7FAC, 0xE24D8B); }
 static NSColor *graphHeatColor(void) { return graphColor(0xEC4647, 0xEB6263); }
+// Memory pressure, as the bar in the menu bar has it: 0 normal, 1 warning,
+// 2 critical. These are states, not things measured, and keep the colours
+// states have everywhere; the normal one is the user's own for memory when
+// they have set colours of their own.
+static int memoryPressureClass(double level) {
+  return level >= 4 ? 2 : level >= 2 ? 1 : 0;
+}
+static NSColor *graphPressureColor(int pressureClass) {
+  switch (pressureClass) {
+  case 2:
+    return graphColor(0xDC3C3D, 0xEB6263);
+  case 1:
+    return graphColor(0xC98500, 0xFBB315);
+  default:
+    return useSystemColors() ? graphColor(0x008A17, 0x0AAC23) : memColor();
+  }
+}
 // The backlights: the colour of light.
 static NSColor *graphLedColor(void) { return graphColor(0xF2A600, 0xD28E05); }
 static NSColor *graphFanColor(void) { return graphColor(0x257DE0, 0x338CED); }
@@ -2334,12 +2352,17 @@ static NSBezierPath *historyLinePath(const history_line_t *line,
 @property(strong, nonatomic) NSArray<NSNumber *> *stackSeries;
 @property(strong, nonatomic) NSArray<NSColor *> *stackColors;
 @property(strong, nonatomic) NSArray<NSString *> *stackLegends;
+// A series of memory pressure levels: the line and the area under it then
+// take, stretch by stretch, the colour of the level that held there.
+@property(nonatomic) int pressureSeries;
 @end
 @implementation MactopChartExtras
 - (instancetype)init {
   self = [super init];
-  if (self)
+  if (self) {
     _bandSeries = kNoSeries;
+    _pressureSeries = kNoSeries;
+  }
   return self;
 }
 @end
@@ -2405,6 +2428,40 @@ static void drawHistoryBand(int series, history_axis_t axis, NSRect chart,
           NSCompositingOperationSourceOver);
     }
   }
+}
+
+// Calls `block` for every stretch of the plot over which the pressure in
+// `series` stayed in one class, left to right, with the class and the
+// stretch's two edges. A sample stands for the interval that ended at it.
+// The stretches meet edge to edge, on device pixels so that no seam shows
+// between two clipped drawings, and the last runs past the plot's right
+// edge to take in the dot at the head of the line.
+static void historyPressureRuns(int series, history_axis_t axis, NSRect chart,
+                                void (^block)(int pressureClass, CGFloat x0,
+                                              CGFloat x1)) {
+  double from = axis.end - axis.window;
+  CGFloat (^edge)(double) = ^CGFloat(double t) {
+    double clamped = MIN(MAX(t, from), axis.end);
+    return round((NSMaxX(chart) - historyAxisOffset(axis, clamped)) * 2.0) /
+           2.0;
+  };
+  int runClass = -1;
+  CGFloat runX = NSMinX(chart);
+  for (int i = 0; i < g_historyCount; i++) {
+    int slot = historySlot(i);
+    int cls = memoryPressureClass(g_history[series][slot]);
+    if (cls == runClass)
+      continue;
+    double prevT = i > 0 ? g_historyTime[historySlot(i - 1)] : from;
+    CGFloat x = i > 0 ? edge(prevT) : NSMinX(chart);
+    if (runClass >= 0 && x > runX)
+      block(runClass, runX, x);
+    if (runClass < 0 || x > runX)
+      runX = x;
+    runClass = cls;
+  }
+  if (runClass >= 0)
+    block(runClass, runX, NSMaxX(chart) + 4);
 }
 
 // Draws `series` as areas stacked bottom-up. The plot is cut into columns
@@ -2525,6 +2582,11 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
   BOOL colored = useColorGraphs();
   NSColor *ink = [NSColor labelColor];
   NSColor *color = colored && seriesColor ? seriesColor : ink;
+  // Without colour there is nothing to tell the levels apart with.
+  BOOL byPressure = colored && extras && extras.pressureSeries != kNoSeries;
+  // The legend and the dot at the head of the line are of the present.
+  if (byPressure)
+    color = graphPressureColor(memoryPressureClass(g_statusPressureLevel));
   NSColor *color2 = colored && secondaryColor
                         ? secondaryColor
                         : [colored ? ink : color colorWithAlphaComponent:0.6];
@@ -2613,20 +2675,37 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
                      minVal, maxVal);
   if (line.elementCount > 1) {
     // The stack already fills the plot under the line.
+    NSBezierPath *area = nil;
     if (!stacked) {
-      NSBezierPath *area = [line copy];
+      area = [line copy];
       [area lineToPoint:NSMakePoint(NSMaxX(chart), NSMinY(chart))];
       [area lineToPoint:NSMakePoint(firstX, NSMinY(chart))];
       [area closePath];
-      NSGradient *gradient = [[NSGradient alloc]
-          initWithStartingColor:[color colorWithAlphaComponent:0.5]
-                    endingColor:[color colorWithAlphaComponent:0.1]];
-      [gradient drawInBezierPath:area angle:90];
     }
     [line setLineWidth:1.5];
     [line setLineJoinStyle:NSLineJoinStyleRound];
-    [color set];
-    [line stroke];
+    void (^drawLine)(NSColor *) = ^(NSColor *c) {
+      if (area) {
+        NSGradient *gradient = [[NSGradient alloc]
+            initWithStartingColor:[c colorWithAlphaComponent:0.5]
+                      endingColor:[c colorWithAlphaComponent:0.1]];
+        [gradient drawInBezierPath:area angle:90];
+      }
+      [c set];
+      [line stroke];
+    };
+    if (byPressure) {
+      // The same line and area, drawn once per stretch and cut to it.
+      historyPressureRuns(extras.pressureSeries, axis, chart,
+                          ^(int pressureClass, CGFloat x0, CGFloat x1) {
+                            [NSGraphicsContext saveGraphicsState];
+                            NSRectClip(NSMakeRect(x0, 0, x1 - x0, h));
+                            drawLine(graphPressureColor(pressureClass));
+                            [NSGraphicsContext restoreGraphicsState];
+                          });
+    } else {
+      drawLine(color);
+    }
   }
   if (line2.elementCount > 1) {
     [line2 setLineWidth:1.2];
@@ -3715,10 +3794,15 @@ static void buildMenu(void) {
         });
     g_delegate.memSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
+          // Memory pressure is the third thing this graph tells, by the
+          // colour of the usage line: green, yellow or red, as the bar in
+          // the menu bar is.
+          MactopChartExtras *extras = [[MactopChartExtras alloc] init];
+          extras.pressureSeries = SeriesMemPressure;
           drawHistory(view, size, SeriesMem, SeriesMemBW, graphMemColor(), nil,
                       chartTitle(@"Menu_RAM"), chartTitle(@"Menu_Usage"),
                       chartTitle(@"Menu_DRAMBW"), kChartPercentBandwidth,
-                      nil);
+                      extras);
         });
     g_delegate.diskSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
@@ -4470,6 +4554,7 @@ static void updateFanOverlay(void) {
     BOOL aneOn = aneIsOn(&metrics);
     sample[SeriesANE] = aneOn ? 1 : 0;
     sample[SeriesMem] = memPct;
+    sample[SeriesMemPressure] = metrics.mem_pressure_level;
     sample[SeriesMemBW] = metrics.dram_bw_combined_gbs;
     sample[SeriesNetIn] = metrics.net_in_bytes_per_sec;
     sample[SeriesNetOut] = metrics.net_out_bytes_per_sec;
