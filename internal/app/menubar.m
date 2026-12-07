@@ -108,6 +108,7 @@ typedef struct {
   int history_minutes;
   int item_spacing;
   int system_colors;
+  int color_graphs;
   char cpu_color[8];
   char gpu_color[8];
   char ane_color[8];
@@ -125,6 +126,7 @@ extern void GoSaveMenuBarConfig(
                                 int fontSize, int powerFontSize,
                                 int historyMinutes,
                                 int itemSpacing, int systemColors,
+                                int colorGraphs,
                                 const char *cpuHex, const char *gpuHex,
                                 const char *aneHex, const char *memHex,
                                 const char *labelHex);
@@ -163,6 +165,7 @@ static menubar_config_t g_config = {
     .history_minutes = 5,
     .item_spacing = 6,
     .system_colors = 1,
+    .color_graphs = 1,
     .cpu_color = "",
     .gpu_color = "",
     .ane_color = "",
@@ -407,30 +410,30 @@ static NSColor *menuBarLabelColor(void) {
 // template: only alpha matters and macOS tints it black or white to suit
 // whatever is behind the menu bar.
 //
-// A template cannot carry a colour, and memory pressure is shown as one. So
-// while the pressure is raised the image is drawn as an ordinary one, in the
-// black or white the menu bar would have tinted it, and only the memory bar
-// differs.
+// A template cannot carry a colour, and the memory bar always has one: it
+// shows memory pressure. So while that bar is shown the image is drawn as an
+// ordinary one, in the black or white the menu bar would have tinted it, and
+// only the memory bar differs.
 static int g_statusPressureLevel = 0;
 static BOOL g_statusBarIsDark = NO;
 // Set while the memory bar is drawn, to the colour it takes instead of ink.
 static NSColor *g_statusFillOverride = nil;
 
-// The colour of the memory bar under pressure: yellow at the kernel's
-// warning level, red at critical, as Activity Monitor's graph has them. Nil
-// while the pressure is normal.
+// The colour of the memory bar, by memory pressure: green while it is
+// normal, yellow at the kernel's warning level, red at critical, as Activity
+// Monitor's graph has them. With colours of the user's own the normal one is
+// theirs, and this is nil for it.
 static NSColor *memoryPressureColor(void) {
   if (g_statusPressureLevel >= 4)
     return [NSColor systemRedColor];
   if (g_statusPressureLevel >= 2)
     return [NSColor systemYellowColor];
-  return nil;
+  return useSystemColors() ? [NSColor systemGreenColor] : nil;
 }
 // Whether the status image is a template: with system colours, unless the
-// memory bar has a warning to show.
+// memory bar is in it.
 static BOOL statusImageIsTemplate(void) {
-  return useSystemColors() &&
-         !(g_config.show_memory && memoryPressureColor() != nil);
+  return useSystemColors() && !g_config.show_memory;
 }
 // What a template's black stands for.
 static NSColor *statusInkColor(void) {
@@ -464,6 +467,57 @@ static NSColor *labelDimColor(void) {
   return [menuBarLabelColor() colorWithAlphaComponent:0.7];
 }
 static NSColor *valueColor(void) { return menuBarLabelColor(); }
+
+// ---- Graph colours ----
+// The history graphs are drawn in colour when the option is on, and in the
+// label colour alone when it is off.
+static BOOL useColorGraphs(void) { return g_config.color_graphs != 0; }
+
+static NSColor *colorFromRGB(uint32_t rgb) {
+  return [NSColor colorWithSRGBRed:((rgb >> 16) & 0xFF) / 255.0
+                             green:((rgb >> 8) & 0xFF) / 255.0
+                              blue:(rgb & 0xFF) / 255.0
+                             alpha:1.0];
+}
+// A colour with a step for the light panel and one for the dark: the same
+// hue, darker where the background is light. It is resolved when drawn.
+static NSColor *graphColor(uint32_t light, uint32_t dark) {
+  if (@available(macOS 10.15, *)) {
+    return [NSColor
+        colorWithName:nil
+        dynamicProvider:^NSColor *(NSAppearance *appearance) {
+          NSAppearanceName match = [appearance
+              bestMatchFromAppearancesWithNames:@[
+                NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+              ]];
+          return colorFromRGB(
+              [match isEqualToString:NSAppearanceNameDarkAqua] ? dark : light);
+        }];
+  }
+  return colorFromRGB(dark);
+}
+// One hue per thing measured, the same on every graph it appears on: the
+// CPU is blue on its own graphs and in the stack of the power graph. The
+// four that are stacked there are told apart by people who do not see red
+// from green as well, in this order. With colours of the user's own, theirs.
+static NSColor *graphCpuColor(void) {
+  return useSystemColors() ? graphColor(0x257DE0, 0x338CED) : cpuColor();
+}
+static NSColor *graphGpuColor(void) {
+  return useSystemColors() ? graphColor(0xF47230, 0xE76624) : gpuColor();
+}
+static NSColor *graphAneColor(void) {
+  return useSystemColors() ? graphColor(0x00B894, 0x00A888) : aneColor();
+}
+static NSColor *graphMemColor(void) {
+  return useSystemColors() ? graphColor(0x6A4CE2, 0x9887EF) : memColor();
+}
+// What comes in - read from the disk, received from the network - and what
+// goes out, on both graphs that have the two.
+static NSColor *graphInColor(void) { return graphColor(0x008A17, 0x0AAC23); }
+static NSColor *graphOutColor(void) { return graphColor(0xEE7FAC, 0xE24D8B); }
+static NSColor *graphHeatColor(void) { return graphColor(0xEC4647, 0xEB6263); }
+static NSColor *graphFanColor(void) { return graphColor(0x257DE0, 0x338CED); }
 static NSColor *headerColor(void) { return menuBarLabelColor(); }
 
 // ---- Settings Window Controller & Delegate Forward Declarations ----
@@ -767,6 +821,7 @@ static NSColor *headerColor(void) { return menuBarLabelColor(); }
 @property(strong) NSButton *coresCheck;
 @property(strong) NSButton *tempFansCheck;
 @property(strong) NSButton *systemColorsCheck;
+@property(strong) NSButton *colorGraphsCheck;
 @property(strong) NSSlider *spacingSlider;
 @property(strong) NSTextField *spacingLabel;
 @property(strong) NSSlider *fontSizeSlider;
@@ -1061,7 +1116,12 @@ static NSString *settingsHeaderTitle(NSString *key) {
                                       to:view
                                      atX:leftX
                                        y:y
-                                   width:totalW - 2 * margin];
+                                   width:leftW];
+  _colorGraphsCheck = [self addCheckbox:@"Menu_ColorGraphs"
+                                     to:view
+                                    atX:rightX
+                                      y:y
+                                  width:rightW];
   y += rowStep + 6;
   CGFloat wellX = leftX;
   _cpuColorWell = [self addColorWell:@"Menu_CPU" to:view atX:&wellX y:y];
@@ -1105,6 +1165,8 @@ static NSString *settingsHeaderTitle(NSString *key) {
   _gpuAreaCheck.enabled = g_config.show_effective != 0;
   _systemColorsCheck.state =
       useSystemColors() ? NSControlStateValueOn : NSControlStateValueOff;
+  _colorGraphsCheck.state =
+      useColorGraphs() ? NSControlStateValueOn : NSControlStateValueOff;
   _coresCheck.enabled = g_config.show_cpu != 0;
   [self syncColorWellsEnabled];
 
@@ -1163,6 +1225,7 @@ static NSString *settingsHeaderTitle(NSString *key) {
   g_config.gpu_area = _gpuAreaCheck.state == NSControlStateValueOn;
   _gpuAreaCheck.enabled = g_config.show_effective != 0;
   g_config.system_colors = _systemColorsCheck.state == NSControlStateValueOn;
+  g_config.color_graphs = _colorGraphsCheck.state == NSControlStateValueOn;
   _coresCheck.enabled = g_config.show_cpu != 0;
   [self syncColorWellsEnabled];
   refreshAllMenuColors();
@@ -2291,11 +2354,11 @@ static double historyAxisTime(history_axis_t axis, CGFloat offset) {
              (axis.width - axis.detailWidth);
 }
 
-// Colour of layer `index` of `count` extra layers. With system colours there
-// is one colour to work with, so the layers differ in strength instead.
+// Colour of layer `index` of `count` extra layers. Without colour there is
+// one ink to work with, so the layers differ in strength instead.
 static NSColor *chartLayerColor(NSColor *configured, NSUInteger index,
                                 NSUInteger count, CGFloat alpha) {
-  if (!useSystemColors())
+  if (useColorGraphs())
     return [configured colorWithAlphaComponent:alpha];
   CGFloat step = count > 1 ? (CGFloat)index / (CGFloat)(count - 1) : 0;
   return [[NSColor labelColor] colorWithAlphaComponent:0.5 - 0.36 * step];
@@ -2440,18 +2503,29 @@ static double chartEasedMax(double shown, double target) {
 }
 
 // One history graph. `secondary` is an optional second series drawn as a
-// dashed line with no fill; `legend` and `secondaryLegend` then name the two
+// dashed line with no fill, in `secondaryColor` - or, with none given, in the
+// ink of the text: a second measure of the same thing, such as its clock,
+// then stays apart from the coloured one without a hue of its own.
+// `seriesColor` nil makes the first line ink as well. Colour is used for the
+// marks only; titles, legends and scales stay in the colour of the text,
+// which is the one sure to be legible on the panel in both appearances.
+// `legend` and `secondaryLegend` then name the two
 // next to a sample of each line. A dot marks the current value of each series
 // at the right edge of the plot, against the scale printed beside it: the
 // graph carries no numeric readout of its own, the figures are in the rows
 // above.
 static void drawHistory(MactopChartView *view, NSSize size, int primary,
-                        int secondary, NSColor *seriesColor, NSString *label,
+                        int secondary, NSColor *seriesColor,
+                        NSColor *secondaryColor, NSString *label,
                         NSString *legend, NSString *secondaryLegend,
                         chart_scale_t scale, MactopChartExtras *extras) {
   CGFloat w = size.width, h = size.height;
-  BOOL systemColors = useSystemColors();
-  NSColor *color = systemColors ? [NSColor labelColor] : seriesColor;
+  BOOL colored = useColorGraphs();
+  NSColor *ink = [NSColor labelColor];
+  NSColor *color = colored && seriesColor ? seriesColor : ink;
+  NSColor *color2 = colored && secondaryColor
+                        ? secondaryColor
+                        : [colored ? ink : color colorWithAlphaComponent:0.6];
   NSDictionary *axisAttrs = @{
     NSFontAttributeName :
         [NSFont monospacedDigitSystemFontOfSize:9 weight:NSFontWeightRegular],
@@ -2495,10 +2569,7 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
     altMax = view.shownAltMax;
   }
 
-  if (systemColors)
-    [[[NSColor labelColor] colorWithAlphaComponent:0.12] set];
-  else
-    [[NSColor colorWithWhite:1.0 alpha:0.08] set];
+  [[ink colorWithAlphaComponent:0.12] set];
   for (int g = 1; g <= 3; g++) {
     CGFloat gy = NSMinY(chart) + (chart.size.height * (CGFloat)g / 4.0);
     NSBezierPath *gridLine = [NSBezierPath bezierPath];
@@ -2514,10 +2585,7 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
     [split moveToPoint:NSMakePoint(sx, NSMinY(chart))];
     [split lineToPoint:NSMakePoint(sx, NSMaxY(chart))];
     [split setLineWidth:1];
-    if (systemColors)
-      [[[NSColor labelColor] colorWithAlphaComponent:0.3] set];
-    else
-      [[NSColor colorWithWhite:1.0 alpha:0.22] set];
+    [[ink colorWithAlphaComponent:0.3] set];
     [split stroke];
   }
 
@@ -2562,14 +2630,14 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
     [line2 setLineWidth:1.2];
     CGFloat dash[2] = {3, 2};
     [line2 setLineDash:dash count:2 phase:0];
-    [[color colorWithAlphaComponent:0.6] set];
+    [color2 set];
     [line2 stroke];
   }
   [NSGraphicsContext restoreGraphicsState];
 
   if (g_historyCount > 0) {
     if (line2) {
-      [[color colorWithAlphaComponent:0.6] set];
+      [color2 set];
       NSBezierPath *ring = [NSBezierPath
           bezierPathWithOvalInRect:NSMakeRect(head2.x - 2, head2.y - 2, 4, 4)];
       [ring setLineWidth:1.2];
@@ -2607,7 +2675,7 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
   NSFont *labelFont = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
   NSDictionary *labelAttrs = @{
     NSFontAttributeName : labelFont,
-    NSForegroundColorAttributeName : color
+    NSForegroundColorAttributeName : colored ? menuBarLabelColor() : color
   };
   [label drawAtPoint:NSMakePoint(padL + 2, h - padT + 2)
       withAttributes:labelAttrs];
@@ -2638,9 +2706,7 @@ static void drawHistory(MactopChartView *view, NSSize size, int primary,
   if (legend.length > 0 && (twoLines || extraCount > 0))
     [entries addObject:@[ legend, @0, color ]];
   if (twoLines)
-    [entries addObject:@[
-      secondaryLegend, @1, [color colorWithAlphaComponent:0.6]
-    ]];
+    [entries addObject:@[ secondaryLegend, @1, color2 ]];
   for (NSUInteger i = 0; extras && i < extras.stackLegends.count; i++)
     [entries addObject:@[
       extras.stackLegends[i], @2,
@@ -2727,7 +2793,8 @@ static void drawClusterHistory(MactopChartView *view, NSSize size, int cluster,
   drawHistory(view, size,
               (effective ? SeriesClusterEffective : SeriesClusterPlain) +
                   cluster,
-              clock ? SeriesClusterFreq + cluster : kNoSeries, cpuColor(),
+              clock ? SeriesClusterFreq + cluster : kNoSeries, graphCpuColor(),
+              nil,
               [NSString
                   stringWithFormat:@"%@ %@", localize(@"Menu_CPU"), name],
               chartTitle(effective ? @"Menu_Effective" : @"Menu_Usage"),
@@ -2753,7 +2820,8 @@ static void persistConfig(void) {
             g_config.show_temp_fans, g_config.gpu_area,
             g_config.font_size, g_config.power_font_size,
             g_config.history_minutes,
-            g_config.item_spacing, g_config.system_colors, g_config.cpu_color,
+            g_config.item_spacing, g_config.system_colors,
+            g_config.color_graphs, g_config.cpu_color,
             g_config.gpu_color, g_config.ane_color, g_config.mem_color,
             g_config.label_color);
       });
@@ -3632,10 +3700,10 @@ static void buildMenu(void) {
           // tinted on this one.
           MactopChartExtras *extras = [[MactopChartExtras alloc] init];
           extras.bandSeries = SeriesANE;
-          extras.bandColor = aneColor();
+          extras.bandColor = graphAneColor();
           extras.bandLegend = chartTitle(@"Overlay_ANE");
           drawHistory(view, size, effective ? SeriesGPU : SeriesGPUPlain,
-                      clock ? SeriesGPUFreq : kNoSeries, gpuColor(),
+                      clock ? SeriesGPUFreq : kNoSeries, graphGpuColor(), nil,
                       localize(@"Menu_GPU"),
                       chartTitle(effective ? @"Menu_Effective" : @"Menu_Usage"),
                       chartTitle(@"Menu_Frequency"),
@@ -3645,7 +3713,7 @@ static void buildMenu(void) {
         });
     g_delegate.memSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
-          drawHistory(view, size, SeriesMem, SeriesMemBW, memColor(),
+          drawHistory(view, size, SeriesMem, SeriesMemBW, graphMemColor(), nil,
                       chartTitle(@"Menu_RAM"), chartTitle(@"Menu_Usage"),
                       chartTitle(@"Menu_DRAMBW"), kChartPercentBandwidth,
                       nil);
@@ -3653,14 +3721,16 @@ static void buildMenu(void) {
     g_delegate.diskSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
           drawHistory(view, size, SeriesDiskRead, SeriesDiskWrite,
-                      [NSColor systemYellowColor], chartTitle(@"Menu_DISK"),
+                      graphInColor(), graphOutColor(),
+                      chartTitle(@"Menu_DISK"),
                       chartTitle(@"Menu_Read"), chartTitle(@"Menu_Write"),
                       kChartThroughput, nil);
         });
     g_delegate.netSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
           drawHistory(view, size, SeriesNetIn, SeriesNetOut,
-                      [NSColor systemBlueColor], chartTitle(@"Menu_NETWORK"),
+                      graphInColor(), graphOutColor(),
+                      chartTitle(@"Menu_NETWORK"),
                       [NSString stringWithFormat:@"↓ %@",
                                                  chartTitle(@"Menu_Download")],
                       [NSString stringWithFormat:@"↑ %@",
@@ -3678,19 +3748,22 @@ static void buildMenu(void) {
             @(SeriesPowerDRAM)
           ];
           extras.stackColors =
-              @[ cpuColor(), gpuColor(), aneColor(), memColor() ];
+@[
+            graphCpuColor(), graphGpuColor(), graphAneColor(), graphMemColor()
+          ];
           extras.stackLegends = @[
             chartTitle(@"Menu_CPU"), chartTitle(@"Menu_GPU"),
             chartTitle(@"Overlay_ANE"), chartTitle(@"Menu_RAM")
           ];
-          drawHistory(view, size, SeriesPowerTotal, kNoSeries,
-                      [NSColor systemTealColor], chartTitle(@"Menu_POWER"),
+          // The total is ink: the colours are those of its parts.
+          drawHistory(view, size, SeriesPowerTotal, kNoSeries, nil, nil,
+                      chartTitle(@"Menu_POWER"),
                       chartTitle(@"Menu_Total"), nil, kChartWatts, extras);
         });
     g_delegate.thermalSparkItem =
         makeChartItem(^(MactopChartView *view, NSSize size) {
           drawHistory(view, size, SeriesCPUTemp, SeriesFanRPM,
-                      [NSColor systemOrangeColor],
+                      graphHeatColor(), graphFanColor(),
                       chartTitle(@"Menu_Thermal").localizedUppercaseString,
                       chartTitle(@"Menu_Temp"),
                       chartTitle(@"Menu_FANS").localizedCapitalizedString,

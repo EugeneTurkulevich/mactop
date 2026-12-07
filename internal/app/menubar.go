@@ -100,6 +100,7 @@ typedef struct {
     int history_minutes;
     int item_spacing;
     int system_colors;
+    int color_graphs;
     char cpu_color[8];
     char gpu_color[8];
     char ane_color[8];
@@ -419,6 +420,7 @@ func applyMenuBarConfig() {
 		ccfg.item_spacing = C.int(*mbCfg.ItemSpacing)
 	}
 	ccfg.system_colors = boolToInt(mbCfg.SystemColors, 1)
+	ccfg.color_graphs = boolToInt(mbCfg.ColorGraphs, 1)
 	copyColorToCBuf(&ccfg.cpu_color, mbCfg.CPUColor)
 	copyColorToCBuf(&ccfg.gpu_color, mbCfg.GPUColor)
 	copyColorToCBuf(&ccfg.ane_color, mbCfg.ANEColor)
@@ -437,7 +439,7 @@ func cBoolToPtr(v C.int) *bool {
 //
 //export GoSaveMenuBarConfig
 func GoSaveMenuBarConfig(sparklineWidth, sparklineHeight, showCPU, showGPU, showANE, showMem, showPower, showPercent, showEffective, showCPUCores, showTempFans, gpuArea,
-	fontSize, powerFontSize, historyMinutes, itemSpacing, systemColors C.int,
+	fontSize, powerFontSize, historyMinutes, itemSpacing, systemColors, colorGraphs C.int,
 	cpuHex, gpuHex, aneHex, memHex, labelHex *C.char) {
 	if currentConfig.MenuBar == nil {
 		currentConfig.MenuBar = &MenuBarConfig{}
@@ -461,6 +463,7 @@ func GoSaveMenuBarConfig(sparklineWidth, sparklineHeight, showCPU, showGPU, show
 	m.ShowTempFans = cBoolToPtr(showTempFans)
 	m.GPUArea = cBoolToPtr(gpuArea)
 	m.SystemColors = cBoolToPtr(systemColors)
+	m.ColorGraphs = cBoolToPtr(colorGraphs)
 	if itemSpacing >= 0 {
 		spacing := int(itemSpacing)
 		m.ItemSpacing = &spacing

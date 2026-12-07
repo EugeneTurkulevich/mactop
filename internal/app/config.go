@@ -65,7 +65,8 @@ type MenuBarConfig struct {
 	ANEColor        string `json:"ane_color,omitempty"`        // Hex color for ANE bar (default: systemPurple)
 	MemColor        string `json:"mem_color,omitempty"`        // Hex color for Memory bar (default: systemOrange)
 	LabelColor      string `json:"label_color,omitempty"`      // Hex color for letter labels, percent text, and wattage text (default: system labelColor)
-	SystemColors    *bool  `json:"system_colors,omitempty"`    // Draw the status item as a template image and the dropdown text and history graphs in system label colors, so macOS picks black/white for the backdrop; the hex colors above are ignored (default: true)
+	SystemColors    *bool  `json:"system_colors,omitempty"`    // Draw the status item and the dropdown text in black or white to suit the backdrop, as macOS does for its own items; the hex colors above are ignored. The memory bar alone keeps a color: green, yellow or red by memory pressure (default: true)
+	ColorGraphs     *bool  `json:"color_graphs,omitempty"`     // Draw the history graphs of the panel in color, one hue per thing measured, each with a light and a dark variant; off, they are drawn in the label color alone. CPU, GPU, ANE and memory take the hex colors above when system_colors is off (default: true)
 	BarOrder        string `json:"bar_order,omitempty"`        // Comma-separated order of status bar items (default: cpu,gpu,ane,memory)
 }
 
@@ -179,6 +180,9 @@ func loadMenuBarConfig() MenuBarConfig {
 	}
 	if m.SystemColors != nil {
 		cfg.SystemColors = m.SystemColors
+	}
+	if m.ColorGraphs != nil {
+		cfg.ColorGraphs = m.ColorGraphs
 	}
 	if m.BarOrder != "" {
 		cfg.BarOrder = m.BarOrder
