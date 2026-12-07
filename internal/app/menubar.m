@@ -1487,18 +1487,18 @@ static CGFloat percentColumnWidth(CGFloat fontSize) {
 }
 
 // Fills `area`, the lower left part of `bar`, with a colour that runs across
-// the whole bar: blue at its left edge, red at its right, whatever the
-// height. So the colour at the area's right edge says how loaded the GPU
+// the whole bar: a dark blue at its left edge, a dark red at its right,
+// whatever the height - muted, so the bar does not outshout its neighbours. So the colour at the area's right edge says how loaded the GPU
 // is, and the area's height is left to say its clock alone.
 static void drawAreaGradient(NSRect area, NSRect bar) {
   NSGradient *gradient = [[NSGradient alloc]
-      initWithStartingColor:[NSColor colorWithSRGBRed:0.16
-                                                green:0.47
-                                                 blue:1.00
+      initWithStartingColor:[NSColor colorWithSRGBRed:0.10
+                                                green:0.26
+                                                 blue:0.62
                                                 alpha:1.0]
-                endingColor:[NSColor colorWithSRGBRed:1.00
-                                                green:0.23
-                                                 blue:0.19
+                endingColor:[NSColor colorWithSRGBRed:0.62
+                                                green:0.13
+                                                 blue:0.11
                                                 alpha:1.0]];
   [NSGraphicsContext saveGraphicsState];
   NSRectClip(area);
