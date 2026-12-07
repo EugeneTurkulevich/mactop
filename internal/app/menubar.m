@@ -1492,13 +1492,13 @@ static CGFloat percentColumnWidth(CGFloat fontSize) {
 // is, and the area's height is left to say its clock alone.
 static void drawAreaGradient(NSRect area, NSRect bar) {
   NSGradient *gradient = [[NSGradient alloc]
-      initWithStartingColor:[NSColor colorWithSRGBRed:0.10
-                                                green:0.26
-                                                 blue:0.62
+      initWithStartingColor:[NSColor colorWithSRGBRed:0.14
+                                                green:0.36
+                                                 blue:0.80
                                                 alpha:1.0]
-                endingColor:[NSColor colorWithSRGBRed:0.62
-                                                green:0.13
-                                                 blue:0.11
+                endingColor:[NSColor colorWithSRGBRed:0.80
+                                                green:0.19
+                                                 blue:0.16
                                                 alpha:1.0]];
   [NSGraphicsContext saveGraphicsState];
   NSRectClip(area);
