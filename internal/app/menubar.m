@@ -4033,7 +4033,8 @@ static void buildMenu(void) {
     g_panelActions = [NSMutableArray array];
     NSArray *actions = @[
       @[ localize(@"Menu_Settings"), @"⌘,", @"openSettings:" ],
-      @[ localize(@"Menu_OpenGitHub"), @"", @"openGitHub:" ],
+      @[ @"GitHub: upstream", @"", @"openGitHub:" ],
+      @[ @"GitHub: fork", @"", @"openForkGitHub:" ],
       @[ localize(@"Menu_OpenTUI"), @"⌘T", @"openTUI:" ],
       @[ localize(@"Menu_Quit"), @"⌘Q", @"quitApp:" ]
     ];
@@ -4508,6 +4509,13 @@ static void updateFanOverlay(void) {
 - (void)openGitHub:(id)sender {
   [[NSWorkspace sharedWorkspace]
       openURL:[NSURL URLWithString:@"https://github.com/metaspartan/mactop"]];
+}
+// The build in the menu bar comes from the fork's integration branch, not
+// from upstream, so the panel links to both.
+- (void)openForkGitHub:(id)sender {
+  [[NSWorkspace sharedWorkspace]
+      openURL:[NSURL URLWithString:@"https://github.com/EugeneTurkulevich/"
+                                   @"mactop/tree/local/integration"]];
 }
 - (void)showHistoryTab:(id)sender {
   selectPanelTab(PanelTabHistory);
