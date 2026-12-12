@@ -1,5 +1,20 @@
 # mactop
 
+## About this fork
+
+This is a fork of [metaspartan/mactop](https://github.com/metaspartan/mactop). Nearly all of the changes here go into one thing: making **menu bar mode a monitor that stays on all day by itself**, without a terminal window. The terminal UI is almost untouched.
+
+- **Runs without the TUI.** `--menubar --no-tui` starts only the menu bar item, so a LaunchAgent can start it at login. See [Menu Bar Only](#menu-bar-only).
+- **A panel instead of a menu.** Clicking the item opens a panel with every reading in columns (CPU, GPU, memory, fans, temperatures, disk, network, power) and a process list on a second tab.
+- **History graphs.** The panel graphs usage, frequency, memory, disk and network I/O, power, temperature and fan speed over a window you choose. Long windows are thinned so that short peaks survive.
+- **A power breakdown that adds up.** The power column lists each consumer and ends in a total: CPU, GPU, ANE, memory, the rest of the chip, display backlight, keyboard backlight, SSD, Wi-Fi, fans, and whatever is left. Fans, Wi-Fi and the non-backlight part of the display are estimates fitted to measurements on one M5 Max, not sensor readings.
+- **Follows the system look.** The item and the panel take their colors from the menu bar and the light or dark theme ("Use System Colors"). The memory bar is colored by memory pressure, and the panel graphs can be colored per metric ("Color Graphs in Panel").
+- **Correct on M5 Max and macOS 27.** CPU power comes from the AppleCLPC counter where it can be read, and the temperature groups account for chips with P- and S-cores.
+
+The earlier part of this work is open upstream as [pull requests](https://github.com/metaspartan/mactop/pulls?q=is%3Apr+author%3AEugeneTurkulevich). Later changes live only here, on the [`local/integration`](https://github.com/EugeneTurkulevich/mactop/tree/local/integration) branch, which also carries a few upstream pull requests by other authors that are not merged yet.
+
+The rest of this README is upstream's, apart from the Menu Bar Only section.
+
 [![Go](https://img.shields.io/github/go-mod/go-version/metaspartan/mactop)](https://pkg.go.dev/github.com/metaspartan/mactop/v2)
 [![GoDoc](https://pkg.go.dev/badge/github.com/metaspartan/mactop/v2)](https://pkg.go.dev/github.com/metaspartan/mactop/v2)
 [![License](https://img.shields.io/github/license/metaspartan/mactop)](https://github.com/metaspartan/mactop/blob/main/LICENSE)
