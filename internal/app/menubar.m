@@ -1774,6 +1774,18 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
       NSFontAttributeName : pf,
       NSForegroundColorAttributeName : statusTextColor()
     };
+    // Reserve room for the widest value seen so far (at least two integer
+    // digits) so the status item does not resize when the reading crosses
+    // 9 -> 10 W. Digits are monospaced, so only their count matters.
+    static NSUInteger wattIntDigits = 2;
+    NSUInteger intDigits = wattStr.length > 3 ? wattStr.length - 3 : 1;
+    if (intDigits > wattIntDigits)
+      wattIntDigits = intDigits;
+    NSString *widest = [NSString
+        stringWithFormat:@"%@.0W",
+                         [@"" stringByPaddingToLength:wattIntDigits
+                                           withString:@"0"
+                                      startingAtIndex:0]];
     // The spacing between sections is the configured one; the text only
     // keeps a hair of room on its left so it never touches a bar.
     NSImage *bolt = statusSymbol(@"bolt.fill", powerFontSize - 2);
@@ -1781,7 +1793,7 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
       powerIconW =
           ceil(statusSymbolFit(bolt, NSMakeSize(powerIconH, powerIconH)).width) +
           1;
-    textW = 2 + powerIconW + ceil([wattStr sizeWithAttributes:wattAttrs].width);
+    textW = 2 + powerIconW + ceil([widest sizeWithAttributes:wattAttrs].width);
   }
 
   // Temperature as one large number, with up to two fan speeds stacked in a
@@ -1955,6 +1967,7 @@ static NSImage *drawStatusBarImage(double cpu, double gpu, BOOL aneOn,
                        NSMakeRect(x + 2, (h - powerIconH) / 2.0, powerIconW - 1,
                                   powerIconH),
                        powerFontSize - 2, 0, NSCompositingOperationSourceOver);
+    // Right-align within the reserved width
     [wattStr drawAtPoint:NSMakePoint(x + textW - textSize.width, ty)
           withAttributes:wattAttrs];
   }
