@@ -759,10 +759,7 @@ func collectMetrics(done chan struct{}, cpumetricsChan chan CPUMetrics, gpumetri
 
 		sampleDuration := max(updateInterval, 100)
 
-		// Integration only: the menu bar panel needs the full list for one sample
-		// in five, while wantAllTemps asks for it on every sample with --menubar.
-		everySample := currentConfig.DefaultLayout == LayoutFan || prometheusPort != ""
-		setFullTempList(everySample || (wantAllTemps() && menubarTempsDue()))
+		setFullTempList(wantAllTemps())
 		m := normalizeSocMetricsPower(sampleSocMetrics(sampleDuration / 2))
 
 		thermalLevel := getThermalStateLevel()
