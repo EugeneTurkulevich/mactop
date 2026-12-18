@@ -11,7 +11,7 @@ This is a fork of [metaspartan/mactop](https://github.com/metaspartan/mactop). N
 - **Follows the system look.** The item and the panel take their colors from the menu bar and the light or dark theme ("Use System Colors"). The memory bar is colored by memory pressure, and the panel graphs can be colored per metric ("Color Graphs in Panel").
 - **Correct on M5 Max and macOS 27.** CPU power comes from the AppleCLPC counter where it can be read, and the temperature groups account for chips with P- and S-cores.
 
-The earlier part of this work is open upstream as [pull requests](https://github.com/metaspartan/mactop/pulls?q=is%3Apr+author%3AEugeneTurkulevich). Later changes live only here, on the [`local/integration`](https://github.com/EugeneTurkulevich/mactop/tree/local/integration) branch, which also carries a few upstream pull requests by other authors that are not merged yet.
+This work has been merged upstream through [pull requests](https://github.com/metaspartan/mactop/pulls?q=is%3Apr+author%3AEugeneTurkulevich) and released in v2.1.7 and v2.1.8. The [`main`](https://github.com/EugeneTurkulevich/mactop) branch of this fork follows upstream and adds only a link to the fork in the menu bar panel and this section.
 
 The rest of this README is upstream's, apart from the Menu Bar Only section.
 

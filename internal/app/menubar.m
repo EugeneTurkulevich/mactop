@@ -5243,12 +5243,11 @@ static void updateFanOverlay(void) {
   [[NSWorkspace sharedWorkspace]
       openURL:[NSURL URLWithString:@"https://github.com/metaspartan/mactop"]];
 }
-// The build in the menu bar comes from the fork's integration branch, not
-// from upstream, so the panel links to both.
+// The build in the menu bar comes from the fork, not from upstream, so the panel links to both.
 - (void)openForkGitHub:(id)sender {
   [[NSWorkspace sharedWorkspace]
-      openURL:[NSURL URLWithString:@"https://github.com/EugeneTurkulevich/"
-                                   @"mactop/tree/local/integration"]];
+      openURL:[NSURL
+                  URLWithString:@"https://github.com/EugeneTurkulevich/mactop"]];
 }
 - (void)showHistoryTab:(id)sender {
   selectPanelTab(PanelTabHistory);
