@@ -62,7 +62,7 @@ func setupUI() {
 	updateHelpText()
 	stderrLogger.Printf("Model: %s\nE-Core Count: %d\nP-Core Count: %d\nS-Core Count: %d\nGPU Core Count: %d", modelName, eCoreCount, pCoreCount, sCoreCount, gpuCoreCount)
 
-	processList = w.NewList()
+	processList = newStickyHeaderList()
 	processList.Title = i18n.T("TUI_ProcessList")
 	processList.TextStyle = ui.NewStyle(ui.ColorGreen)
 	processList.WrapText = false
@@ -1158,17 +1158,13 @@ func aneOnOffLabel(dutyPct float64) string {
 // particular the power-state fallback never showing a wattage, since the C side
 // leaves ANEW at 0 there) is unit-testable without a live UI widget.
 func aneGaugeTitle(m CPUMetrics, aneUtil, bw float64, bwMode bool) string {
-	if m.ANEExclave {
-		return fmt.Sprintf("ANE: %s", aneOnOffLabel(aneUtil))
-	}
-	if m.ANEPowered && !bwMode {
-		// IORegistry power-state fallback (non-exclave Ultra dies on macOS 27):
-		// the C side populates aneActive (the duty cycle) but never anePower, so
-		// ANEW is provably 0 here — a wattage template (compact or not) would
-		// render "0.0W" and contradict the powered/idle label. This must run
-		// before the compact branch, since compact layouts would otherwise embed
-		// the dead watts via Metrics_ANEGaugeCompact.
-		return fmt.Sprintf("ANE %s", anePoweredLabel(aneUtil))
+	if !aneUsesPowerTier(m) {
+		if m.ANEExclave {
+			return fmt.Sprintf("ANE: %s", aneOnOffLabel(aneUtil))
+		}
+		if m.ANEPowered && !bwMode {
+			return fmt.Sprintf("ANE %s", anePoweredLabel(aneUtil))
+		}
 	}
 	if isCompactLayout() {
 		if bwMode {
@@ -1188,6 +1184,9 @@ func aneGaugeTitle(m CPUMetrics, aneUtil, bw float64, bwMode bool) string {
 // return "" so the Gauge falls back to its default percent label. Mirrors the
 // power-state branches of aneGaugeTitle so the bar label and title agree.
 func aneGaugeInnerLabel(m CPUMetrics, aneUtil float64, bwMode bool) string {
+	if aneUsesPowerTier(m) {
+		return ""
+	}
 	switch {
 	case m.ANEExclave:
 		return aneOnOffLabel(aneUtil)
@@ -1204,14 +1203,13 @@ func aneGaugeInnerLabel(m CPUMetrics, aneUtil float64, bwMode bool) string {
 // ANEW is provably 0 on that fallback path) is unit-testable without a live UI
 // widget.
 func aneChartTitle(m CPUMetrics, anePct, peak, aneWatts, aneBW float64, bwMode bool, isPeakLayout bool) string {
-	if m.ANEExclave {
-		return fmt.Sprintf("ANE: %s", aneOnOffLabel(anePct))
-	}
-	if m.ANEPowered && !bwMode {
-		// Power-state fallback: anePower is never set, so ANEW is 0 and any
-		// wattage-bearing template would render "... 0.00W". Use the
-		// powered/idle word, matching aneGaugeTitle.
-		return fmt.Sprintf("ANE: %s", anePoweredLabel(anePct))
+	if !aneUsesPowerTier(m) {
+		if m.ANEExclave {
+			return fmt.Sprintf("ANE: %s", aneOnOffLabel(anePct))
+		}
+		if m.ANEPowered && !bwMode {
+			return fmt.Sprintf("ANE: %s", anePoweredLabel(anePct))
+		}
 	}
 	if isPeakLayout {
 		if bwMode {
@@ -1246,6 +1244,9 @@ const (
 // priority (binary ON/idle), then the ANEPowered fallback (powered/idle),
 // otherwise percentages.
 func aneClusterLabelModeFor(m CPUMetrics) aneClusterLabelMode {
+	if aneUsesPowerTier(m) {
+		return aneClusterLabelPercent
+	}
 	if m.ANEExclave {
 		return aneClusterLabelExclave
 	}
@@ -1308,7 +1309,7 @@ func formatDualANEClusterChartText(c0, c1 float64, mode aneClusterLabelMode, nCl
 // diverging — so it returns false and the caller falls back to the
 // gauge-consistent single-series path.
 func shouldRenderDualANEClusters(m CPUMetrics) bool {
-	if len(m.ANEClusterActive) <= 1 {
+	if len(m.ANEClusterActive) <= 1 || aneUsesPowerTier(m) {
 		return false
 	}
 	return m.ANEPowered || m.ANEExclave
@@ -1416,15 +1417,15 @@ func updateCPUGaugeTitles(totalUsage float64, cpuMetrics CPUMetrics) {
 func updatePowerChartText(cpuMetrics CPUMetrics, thermalStr string) {
 	PowerChart.Title = i18n.T("TUI_PowerUsage")
 
-	// When the ANE energy counter is dead (macOS 27+), a wattage reading
-	// would always be a meaningless 0.00 W — show fabric bandwidth instead,
-	// matching the ANE gauge.
+	// When the ANE energy counter is dead (macOS 27+), wattage is unavailable.
+	// Keep this power-only chart in watts instead of mixing in bandwidth units;
+	// the ANE gauge and history charts still expose the bandwidth fallback.
 	bwMode := aneBWLabelMode(cpuMetrics)
 
 	if isCompactLayout() {
 		aneStr := fmt.Sprintf("%.1fW", cpuMetrics.ANEW)
 		if bwMode {
-			aneStr = fmt.Sprintf("%.1fGB/s", cpuMetrics.ANEBW)
+			aneStr = "N/A"
 		}
 		PowerChart.Title = i18n.T("Metrics_PowerChartTitleCompact")
 		PowerChart.Text = fmt.Sprintf(i18n.T("Metrics_PowerChartTextCompact"),
@@ -1438,7 +1439,7 @@ func updatePowerChartText(cpuMetrics CPUMetrics, thermalStr string) {
 	} else {
 		aneStr := fmt.Sprintf("%.2f W", cpuMetrics.ANEW)
 		if bwMode {
-			aneStr = fmt.Sprintf("%.2f GB/s", cpuMetrics.ANEBW)
+			aneStr = "N/A"
 		}
 		uptimeSeconds, _ := GetNativeUptime()
 		uptimeStr := formatTime(float64(uptimeSeconds))
@@ -1455,6 +1456,10 @@ func updatePowerChartText(cpuMetrics CPUMetrics, thermalStr string) {
 		)
 	}
 
+	if line := formatFanSummaryLine(cpuMetrics.Fans, isCompactLayout()); line != "" {
+		PowerChart.Text += "\n" + line
+	}
+
 	if line := formatBatteryLine(); line != "" {
 		PowerChart.Text += "\n" + line
 	}
@@ -1462,6 +1467,30 @@ func updatePowerChartText(cpuMetrics CPUMetrics, thermalStr string) {
 	if line := powerSupplyLine(); line != "" {
 		PowerChart.Text += "\n" + line
 	}
+}
+
+func formatFanSummaryLine(fans []FanInfo, compact bool) string {
+	if len(fans) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(fans))
+	for _, fan := range fans {
+		if !fan.TachReadable {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%d", fan.ActualRPM))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	if len(parts) == 1 {
+		return fmt.Sprintf("Fan: %s RPM", parts[0])
+	}
+	sep := " / "
+	if compact {
+		sep = "/"
+	}
+	return fmt.Sprintf("Fans: %s RPM", strings.Join(parts, sep))
 }
 
 func updateMemoryGaugeTitle(memoryMetrics MemoryMetrics) {
@@ -1868,6 +1897,10 @@ func parseCommandLineFlags() {
 	flag.BoolVar(&overlayWorker, "overlay-worker", false, "Internal: Run as overlay worker process")
 	flag.StringVar(&overlaySections, "overlay-sections", "", "Comma-separated visible sections for overlay (e.g. cpu,gpu,memory)")
 	flag.Float64Var(&overlayOpacity, "overlay-opacity", 0.88, "Overlay window opacity (0.15-1.0)")
+	flag.StringVar(&overlayTheme, "overlay-theme", "", "Overlay color theme: glass, matrix, cyan, amber, rose, mono")
+	flag.StringVar(&overlayStyle, "overlay-style", "", "Overlay backdrop style: glass, solid")
+	flag.StringVar(&overlayScale, "overlay-scale", "", "Overlay HUD size scale: compact, normal, large")
+	flag.StringVar(&overlayPosition, "overlay-position", "", "Overlay corner snap position: top-left, top-right, bottom-left, bottom-right")
 	flag.IntVar(&filterPID, "pid", 0, "Monitor a specific process by PID")
 	flag.BoolVar(&fanControl, "fan-control", false, "Enable interactive fan speed control (⚠️  writes to SMC)")
 	flag.StringVar(&fanSetSpec, "fan-set", "", "Set fan speed headlessly and exit: RPM, percent (e.g. 60%), min, max, or auto (requires root, ⚠️  writes to SMC)")

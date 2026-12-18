@@ -52,6 +52,7 @@ typedef struct {
     double tflops_fp32;
     char rdma_status[64];
     double dram_bw_combined_gbs;
+    double ane_bw_combined_gbs;
     int fan_count;
     int fan_rpm[4];
     char fan_name[4][32];
@@ -106,6 +107,7 @@ typedef struct {
     char ane_color[8];
     char mem_color[8];
     char label_color[8];
+    char bar_order[64];
 } menubar_config_t;
 
 // One row of the panel's process list.
@@ -426,6 +428,7 @@ func applyMenuBarConfig() {
 	copyColorToCBuf(&ccfg.ane_color, mbCfg.ANEColor)
 	copyColorToCBuf(&ccfg.mem_color, mbCfg.MemColor)
 	copyColorToCBuf(&ccfg.label_color, mbCfg.LabelColor)
+	copyToCChars(ccfg.bar_order[:], normalizeMenuBarOrder(mbCfg.BarOrder))
 	C.setMenuBarConfig(&ccfg)
 }
 
@@ -716,6 +719,7 @@ func updateMenuBarFromPayload(p MenuBarMetricsPayload) {
 
 	// DRAM Bandwidth
 	cm.dram_bw_combined_gbs = C.double(p.CPUMetrics.DRAMBWCombined)
+	cm.ane_bw_combined_gbs = C.double(p.CPUMetrics.ANEBW)
 
 	// SysInfo Mapping
 	cm.gpu_core_count = C.int(p.SysInfo.GPUCoreCount)

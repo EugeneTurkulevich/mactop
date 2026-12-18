@@ -213,6 +213,10 @@ const aneBWRefFloorGBs = 4.0
 // is dead (macOS 27 beta zeroed all per-block energy counters) but the AMC
 // "ANE RD/WR" byte counters show traffic, it falls back to a bandwidth-based
 // activity estimate so ANE usage doesn't silently read 0 on newer OSes.
+func aneUsesPowerTier(m CPUMetrics) bool {
+	return m.ANEW > 0 || aneWattsSeen.Load()
+}
+
 func aneUtilizationPercent(m CPUMetrics) float64 {
 	// 0. Power, once this session has seen the engine draw any, which is
 	// when it is known that its power is reported here. Every other signal
@@ -666,6 +670,15 @@ func getNetDiskMetrics() NetDiskMetrics {
 }
 
 func collectNetDiskMetrics(done chan struct{}, netdiskMetricsChan chan NetDiskMetrics) {
+	sleepTimer := time.NewTimer(time.Hour)
+	if !sleepTimer.Stop() {
+		select {
+		case <-sleepTimer.C:
+		default:
+		}
+	}
+	defer sleepTimer.Stop()
+
 	for {
 		start := time.Now()
 
@@ -681,9 +694,18 @@ func collectNetDiskMetrics(done chan struct{}, netdiskMetricsChan chan NetDiskMe
 		elapsed := time.Since(start)
 		sleepTime := time.Duration(updateInterval)*time.Millisecond - elapsed
 		if sleepTime > 0 {
+			sleepTimer.Reset(sleepTime)
 			select {
-			case <-time.After(sleepTime):
+			case <-done:
+				return
+			case <-sleepTimer.C:
 			case <-interruptChan:
+				if !sleepTimer.Stop() {
+					select {
+					case <-sleepTimer.C:
+					default:
+					}
+				}
 			}
 		}
 	}
@@ -723,14 +745,24 @@ func collectMetrics(done chan struct{}, cpumetricsChan chan CPUMetrics, gpumetri
 		maxFP32TFLOPs = float64(sysInfo.GPUCoreCount) * float64(maxGPUFreq) * 0.000256
 	}
 
+	sleepTimer := time.NewTimer(time.Hour)
+	if !sleepTimer.Stop() {
+		select {
+		case <-sleepTimer.C:
+		default:
+		}
+	}
+	defer sleepTimer.Stop()
+
 	for {
 		start := time.Now()
 
 		sampleDuration := max(updateInterval, 100)
 
-		// Integration only: the panel's temperature rows (feat/menubar-icons-history)
-		// need the full list for one sample in five.
-		setFullTempList(wantAllTemps() || menubarTempsDue())
+		// Integration only: the menu bar panel needs the full list for one sample
+		// in five, while wantAllTemps asks for it on every sample with --menubar.
+		everySample := currentConfig.DefaultLayout == LayoutFan || prometheusPort != ""
+		setFullTempList(everySample || (wantAllTemps() && menubarTempsDue()))
 		m := normalizeSocMetricsPower(sampleSocMetrics(sampleDuration / 2))
 
 		thermalLevel := getThermalStateLevel()
@@ -761,15 +793,17 @@ func collectMetrics(done chan struct{}, cpumetricsChan chan CPUMetrics, gpumetri
 		}
 
 		tbNetStats := GetThunderboltNetStats()
-		publishPrometheusMetrics(prometheusMetricsSnapshot{
-			SystemInfo:   sysInfo,
-			CPUMetrics:   cpuMetrics,
-			GPUMetrics:   gpuMetrics,
-			Memory:       getMemoryMetrics(),
-			TBNetStats:   tbNetStats,
-			RDMAStatus:   rdmaStatus,
-			ThermalLevel: thermalLevel,
-		})
+		if prometheusPort != "" {
+			publishPrometheusMetrics(prometheusMetricsSnapshot{
+				SystemInfo:   sysInfo,
+				CPUMetrics:   cpuMetrics,
+				GPUMetrics:   gpuMetrics,
+				Memory:       getMemoryMetrics(),
+				TBNetStats:   tbNetStats,
+				RDMAStatus:   rdmaStatus,
+				ThermalLevel: thermalLevel,
+			})
+		}
 
 		if dispatchMetrics(done, cpumetricsChan, gpumetricsChan, tbNetStatsChan, triggerProcessCollectionChan, cpuMetrics, gpuMetrics, tbNetStats) {
 			return
@@ -794,9 +828,18 @@ func collectMetrics(done chan struct{}, cpumetricsChan chan CPUMetrics, gpumetri
 		elapsed := time.Since(start)
 		sleepTime := time.Duration(updateInterval)*time.Millisecond - elapsed
 		if sleepTime > 0 {
+			sleepTimer.Reset(sleepTime)
 			select {
-			case <-time.After(sleepTime):
+			case <-done:
+				return
+			case <-sleepTimer.C:
 			case <-interruptChan:
+				if !sleepTimer.Stop() {
+					select {
+					case <-sleepTimer.C:
+					default:
+					}
+				}
 			}
 		}
 	}
@@ -849,7 +892,7 @@ func updatePrometheusSensors(fans []FanInfo, sensors []TempSensor) {
 // only the CPU and GPU averages, so the per-sensor SMC reads can be skipped.
 // Headless mode samples elsewhere and keeps the C default (full list).
 func wantAllTemps() bool {
-	return currentConfig.DefaultLayout == LayoutFan || prometheusPort != ""
+	return currentConfig.DefaultLayout == LayoutFan || prometheusPort != "" || menubar
 }
 
 func shouldCollectPorts() bool {
@@ -857,6 +900,19 @@ func shouldCollectPorts() bool {
 	// the ports layout is active or Prometheus is exporting port gauges.
 	// Headless mode collects ports separately in collectHeadlessData.
 	return isPortsLayoutActive() || prometheusPort != ""
+}
+
+func shouldCollectProcesses() bool {
+	if filterPID > 0 {
+		return true
+	}
+	switch currentConfig.DefaultLayout {
+	case LayoutGaugesOnly, LayoutSmall, LayoutMicro, LayoutPico,
+		LayoutInfo, LayoutFan, LayoutHistorySoC, LayoutHistorySoCMem, LayoutPorts:
+		return false
+	default:
+		return true
+	}
 }
 
 func collectProcessMetrics(done chan struct{}, processMetricsChan chan []ProcessMetrics, portMetricsChan chan []PortMetrics, triggerChan chan struct{}) {
@@ -867,17 +923,31 @@ func collectProcessMetrics(done chan struct{}, processMetricsChan chan []Process
 		case <-triggerChan:
 			renderMutex.Lock()
 			sysPct := lastGPUMetrics.ActivePercent
-			renderMutex.Unlock()
-
-			if processes, err := getProcessList(sysPct); err == nil {
-				processMetricsChan <- processes
-			} else {
-				stderrLogger.Printf("Error getting process list: %v\n", err)
-			}
-
-			renderMutex.Lock()
+			collectProcs := shouldCollectProcesses()
 			collectPorts := shouldCollectPorts()
 			renderMutex.Unlock()
+
+			if collectProcs {
+				if processes, err := getProcessList(sysPct); err == nil {
+					select {
+					case <-done:
+						return
+					case processMetricsChan <- processes:
+					default:
+						select {
+						case <-processMetricsChan:
+						default:
+						}
+						select {
+						case processMetricsChan <- processes:
+						default:
+						}
+					}
+				} else {
+					stderrLogger.Printf("Error getting process list: %v\n", err)
+				}
+			}
+
 			if !collectPorts {
 				continue
 			}

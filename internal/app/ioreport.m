@@ -191,6 +191,29 @@ typedef struct {
 
 static IOReportSubscriptionRef g_subscription = NULL;
 static CFMutableDictionaryRef g_channels = NULL;
+static CFDictionaryRef g_prevSample = NULL;
+static uint64_t g_prevSampleTime = 0;
+static IOReportSubscriptionRef g_prevSampleSub = NULL;
+static int g_aneNeedsPowerStatePoll = 0;
+static io_service_t g_cachedAneSvcs[MAX_ANE_SERVICES];
+static int g_cachedAneSvcCount = -1;
+static int g_cachedAneExclave = 0;
+static uint64_t g_sampleTick = 0;
+static uint64_t g_lastSocTempNs = 0;
+static uint64_t g_lastCoreTempListNs = 0;
+static float g_cachedSocTemp = 0.0f;
+static float g_cachedCpuTemp = 0.0f;
+static float g_cachedGpuTemp = 0.0f;
+static uint64_t g_all_temp_read_tick[512];
+static int g_cpu_key_all_idx[64];
+static int g_gpu_key_all_idx[64];
+static int g_temp_key_idx_ready = 0;
+static io_connect_t g_fanCacheConn = 0;
+static int g_fanCacheCount = -1;
+static int g_fanCacheMin[8];
+static int g_fanCacheMax[8];
+static io_connect_t g_sysPwrCacheConn = 0;
+static int g_sysPwrCacheIdx = -1;
 static io_connect_t g_smcConn = 0;
 static bool g_energyModelCpuGated = false;
 static bool g_energyModelDramGated = false;
@@ -221,6 +244,7 @@ static int g_direct_dram_bw_available = 0;
 static int g_direct_dram_bw_zero_samples = 0;
 static int g_dram_bw_fallback_enabled = 0;
 static int g_pmp_channels_attempted = 0;
+static int g_pmp_dram_seen = 0;
 static int g_bg_calibration_started = 0;
 static double g_dramPowerFloorW = 0.0;
 static int g_dram_power_calibrated = 0;
@@ -297,6 +321,8 @@ static CFArrayRef getCachedHIDServices(void) {
 static int cfStringStartsWith(CFStringRef str, const char *prefix);
 static int amcChannelDirection(const char *chn);
 static int isExactAggregateDCSChannel(const char *chn);
+static int isTotalDCSChannel(const char *chn);
+static int isPrimAggregateDCSChannel(const char *chn);
 static int isPartitionDCSChannel(const char *chn);
 static int isClientDCSChannel(const char *chn);
 static int validIOReportCounter(int64_t val);
@@ -346,7 +372,7 @@ static void loadCpuFrequencies() {
     io_name_t name;
     IORegistryEntryGetName(entry, name);
 
-    if (strcmp(name, "pmgr") == 0) {
+    if (strncmp(name, "pmgr", 4) == 0) {
       CFMutableDictionaryRef properties = NULL;
       if (IORegistryEntryCreateCFProperties(
               entry, &properties, kCFAllocatorDefault, 0) == kIOReturnSuccess) {
@@ -426,7 +452,7 @@ static void loadGpuFrequencies() {
     io_name_t name;
     IORegistryEntryGetName(entry, name);
 
-    if (strcmp(name, "pmgr") == 0 || strcmp(name, "clpc") == 0) {
+    if (strncmp(name, "pmgr", 4) == 0 || strcmp(name, "clpc") == 0) {
       CFMutableDictionaryRef properties = NULL;
       if (IORegistryEntryCreateCFProperties(
               entry, &properties, kCFAllocatorDefault, 0) == kIOReturnSuccess) {
@@ -508,6 +534,8 @@ static void loadGpuFrequencies() {
       }
     }
     IOObjectRelease(entry);
+    if (g_gpu_freq_count > 0)
+      break;
   }
   IOObjectRelease(iterator);
 }
@@ -846,13 +874,22 @@ static const double kMaxPlausiblePowerWatts = 1000.0;
 //         would include battery charging) keep PSTR.
 static double readSystemPower(io_connect_t conn) {
   static const char *keys[] = {"PSTR", "PDTR", "PD0R"};
+  if (g_sysPwrCacheConn == conn && g_sysPwrCacheIdx >= 0) {
+    double w = SMCGetFloatValue(conn, keys[g_sysPwrCacheIdx]);
+    if (w > 0 && w <= kMaxPlausiblePowerWatts)
+      return w;
+    g_sysPwrCacheIdx = -1;
+  }
   for (int scaledOnly = 1; scaledOnly >= 0; scaledOnly--) {
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
       if (scaledOnly && !SMCKeyTypeIsScaled(conn, keys[i]))
         continue;
       double w = SMCGetFloatValue(conn, keys[i]);
-      if (w > 0 && w <= kMaxPlausiblePowerWatts)
+      if (w > 0 && w <= kMaxPlausiblePowerWatts) {
+        g_sysPwrCacheConn = conn;
+        g_sysPwrCacheIdx = (int)i;
         return w;
+      }
     }
   }
   return 0;
@@ -1440,6 +1477,88 @@ static double clpcEnergyWatts(CFDictionaryRef item, const char *grp,
   return (double)nanojoules / 1e9 / (durationMs / 1000.0);
 }
 
+static CFDictionaryRef filterSamplingChannels(CFDictionaryRef src,
+                                              int groupKind) {
+  if (src == NULL)
+    return NULL;
+  CFArrayRef arr = CFDictionaryGetValue(src, CFSTR("IOReportChannels"));
+  CFIndex n = arr ? CFArrayGetCount(arr) : 0;
+  if (n == 0)
+    return CFRetain(src);
+
+  CFMutableArrayRef kept =
+      CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+  if (kept == NULL)
+    return CFRetain(src);
+
+  for (CFIndex i = 0; i < n; i++) {
+    CFDictionaryRef ch = (CFDictionaryRef)CFArrayGetValueAtIndex(arr, i);
+    if (ch == NULL)
+      continue;
+    CFStringRef nm = IOReportChannelGetChannelName(ch);
+    CFStringRef sg = IOReportChannelGetSubGroup(ch);
+    char chn[256] = {0};
+    char sub[64] = {0};
+    if (nm)
+      CFStringGetCString(nm, chn, sizeof(chn), kCFStringEncodingUTF8);
+    if (sg)
+      CFStringGetCString(sg, sub, sizeof(sub), kCFStringEncodingUTF8);
+
+    int keep = 0;
+    if (groupKind == 0) {
+      if (strstr(chn, "CPU Energy") != NULL ||
+          strstr(chn, "CPUs Energy") != NULL ||
+          strcmp(chn, "GPU Energy") == 0 ||
+          strcmp(chn, "GPU") == 0 ||
+          strncmp(chn, "GPU SRAM", 8) == 0 ||
+          strstr(chn, "ANE") != NULL ||
+          strstr(chn, "NPU") != NULL ||
+          strstr(chn, "Neural") != NULL ||
+          strstr(chn, "ane") != NULL ||
+          strncmp(chn, "DRAM", 4) == 0) {
+        keep = 1;
+      }
+    } else if (groupKind == 1) {
+      if (strcmp(sub, "GPU Performance States") == 0 &&
+          strcmp(chn, "GPUPH") == 0) {
+        keep = 1;
+      }
+    } else if (groupKind == 2) {
+      if (strcmp(sub, "CPU Complex Performance States") == 0) {
+        keep = 1;
+      }
+    } else if (groupKind == 3) {
+      if (strncmp(chn, "ANE", 3) == 0 ||
+          isExactAggregateDCSChannel(chn) ||
+          isTotalDCSChannel(chn) ||
+          isPrimAggregateDCSChannel(chn) ||
+          isPartitionDCSChannel(chn) ||
+          isClientDCSChannel(chn) ||
+          amcChannelDirection(chn) != 0) {
+        keep = 1;
+      }
+    }
+    if (keep)
+      CFArrayAppendValue(kept, ch);
+  }
+
+  if (CFArrayGetCount(kept) == 0) {
+    CFRelease(kept);
+    return CFRetain(src);
+  }
+
+  CFMutableDictionaryRef out = CFDictionaryCreateMutable(
+      kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  if (out == NULL) {
+    CFRelease(kept);
+    return CFRetain(src);
+  }
+  CFDictionarySetValue(out, CFSTR("IOReportChannels"), kept);
+  CFRelease(kept);
+  return out;
+}
+
 int initIOReport() {
   if (g_channels != NULL) {
     return 0;
@@ -1450,51 +1569,69 @@ int initIOReport() {
   CFStringRef cpuGroup = CFSTR("CPU Stats");
   CFStringRef amcGroup = CFSTR("AMC Stats");
 
-  CFDictionaryRef energyChan =
+  CFDictionaryRef energyRaw =
       IOReportCopyChannelsInGroup(energyGroup, NULL, 0, 0, 0);
-  CFDictionaryRef gpuChan =
+  CFDictionaryRef gpuRaw =
       IOReportCopyChannelsInGroup(gpuGroup, NULL, 0, 0, 0);
-  int hasGpu = (gpuChan != NULL);
+  int hasGpu = (gpuRaw != NULL);
   int hasCpu = 0, hasAmc = 0;
 
-  if (energyChan == NULL) {
+  if (energyRaw == NULL) {
+    if (gpuRaw != NULL)
+      CFRelease(gpuRaw);
     fprintf(stderr, "initIOReport: 'Energy Model' channel group not found\n");
     return -1;
   }
 
-  if (gpuChan != NULL) {
+  CFDictionaryRef energyFiltered = filterSamplingChannels(energyRaw, 0);
+  CFRelease(energyRaw);
+  CFMutableDictionaryRef energyChan = CFDictionaryCreateMutableCopy(
+      kCFAllocatorDefault, CFDictionaryGetCount(energyFiltered),
+      energyFiltered);
+  CFRelease(energyFiltered);
+  if (energyChan == NULL) {
+    if (gpuRaw != NULL)
+      CFRelease(gpuRaw);
+    return -2;
+  }
+
+  if (gpuRaw != NULL) {
+    CFDictionaryRef gpuChan = filterSamplingChannels(gpuRaw, 1);
+    CFRelease(gpuRaw);
     IOReportMergeChannels(energyChan, gpuChan, NULL);
     CFRelease(gpuChan);
   } else {
     fprintf(stderr, "initIOReport: warning: 'GPU Stats' channel group not found\n");
   }
 
-  // Forward-compat: Apple is migrating block-energy accounting (macOS 27 beta
-  // ships new pmgr "energy-counters" descriptors, and powermetrics carries an
-  // "Energy Counters" group name in its channel tables). Merge that group too
-  // if it ever appears so mactop picks the new source up automatically; absent
-  // on current OSes, this is a no-op.
-  CFDictionaryRef energyCountersChan =
+  CFDictionaryRef energyCountersRaw =
       IOReportCopyChannelsInGroup(CFSTR("Energy Counters"), NULL, 0, 0, 0);
-  if (energyCountersChan != NULL) {
+  if (energyCountersRaw != NULL) {
+    CFDictionaryRef energyCountersChan =
+        filterSamplingChannels(energyCountersRaw, 0);
+    CFRelease(energyCountersRaw);
     IOReportMergeChannels(energyChan, energyCountersChan, NULL);
     CFRelease(energyCountersChan);
   }
 
-  CFDictionaryRef cpuChan =
+  CFDictionaryRef cpuRaw =
       IOReportCopyChannelsInGroup(cpuGroup, NULL, 0, 0, 0);
-  hasCpu = (cpuChan != NULL);
-  if (cpuChan != NULL) {
+  hasCpu = (cpuRaw != NULL);
+  if (cpuRaw != NULL) {
+    CFDictionaryRef cpuChan = filterSamplingChannels(cpuRaw, 2);
+    CFRelease(cpuRaw);
     IOReportMergeChannels(energyChan, cpuChan, NULL);
     CFRelease(cpuChan);
   } else {
     fprintf(stderr, "initIOReport: warning: 'CPU Stats' channel group not found\n");
   }
 
-  CFDictionaryRef amcChan =
+  CFDictionaryRef amcRaw =
       IOReportCopyChannelsInGroup(amcGroup, NULL, 0, 0, 0);
-  hasAmc = (amcChan != NULL);
-  if (amcChan != NULL) {
+  hasAmc = (amcRaw != NULL);
+  if (amcRaw != NULL) {
+    CFDictionaryRef amcChan = filterSamplingChannels(amcRaw, 3);
+    CFRelease(amcRaw);
     IOReportMergeChannels(energyChan, amcChan, NULL);
     CFRelease(amcChan);
   }
@@ -1564,6 +1701,7 @@ int initIOReport() {
   g_direct_dram_bw_zero_samples = 0;
   g_dram_bw_fallback_enabled = 0;
   g_pmp_channels_attempted = 0;
+  g_pmp_dram_seen = 0;
   g_bg_calibration_started = 0;
   g_dramPowerFloorW = 0.0;
   g_dram_power_calibrated = 0;
@@ -2152,6 +2290,20 @@ static int isExactAggregateDCSChannel(const char *chn) {
   return 0;
 }
 
+static int isTotalDCSChannel(const char *chn) {
+  if (chn == NULL)
+    return 0;
+  return strcmp(chn, "TOTAL DCS") == 0 || strcmp(chn, "TOTAL DCS RD") == 0 ||
+         strcmp(chn, "TOTAL DCS WR") == 0;
+}
+
+static int isPrimAggregateDCSChannel(const char *chn) {
+  if (chn == NULL)
+    return 0;
+  return strcmp(chn, "PRIM DCS") == 0 || strcmp(chn, "PRIM DCS RD") == 0 ||
+         strcmp(chn, "PRIM DCS WR") == 0;
+}
+
 static int isPartitionDCSChannel(const char *chn) {
   if (chn == NULL)
     return 0;
@@ -2164,8 +2316,21 @@ static int isPartitionDCSChannel(const char *chn) {
 
 static int isClientDCSChannel(const char *chn) {
   return chn != NULL && !isExactAggregateDCSChannel(chn) &&
+         !isTotalDCSChannel(chn) && !isPrimAggregateDCSChannel(chn) &&
          !isPartitionDCSChannel(chn) &&
          strstr(chn, " DCS ") != NULL;
+}
+
+static int isAccClusterChannel(const char *chn, const char *prefix) {
+  if (chn == NULL || prefix == NULL)
+    return 0;
+  size_t len = strlen(prefix);
+  if (strncmp(chn, prefix, len) != 0)
+    return 0;
+  const char *p = chn + len;
+  while (*p >= '0' && *p <= '9')
+    p++;
+  return *p == '\0';
 }
 
 static int validIOReportCounter(int64_t val) {
@@ -2655,8 +2820,30 @@ static void loadAllTempSensors() {
     snprintf(sensor->name, sizeof(sensor->name), "%s %c%c", tempSensorName(key),
              key[2], key[3]);
     sensor->value = val;
+    g_all_temp_read_tick[g_all_temp_sensor_count] = g_sampleTick;
     g_all_temp_sensor_count++;
   }
+  for (int i = 0; i < 64; i++) {
+    g_cpu_key_all_idx[i] = -1;
+    g_gpu_key_all_idx[i] = -1;
+  }
+  for (int i = 0; i < g_cpu_key_count; i++) {
+    for (int j = 0; j < g_all_temp_sensor_count; j++) {
+      if (strcmp(g_cpu_keys[i], g_all_temp_sensors[j].key) == 0) {
+        g_cpu_key_all_idx[i] = j;
+        break;
+      }
+    }
+  }
+  for (int i = 0; i < g_gpu_key_count; i++) {
+    for (int j = 0; j < g_all_temp_sensor_count; j++) {
+      if (strcmp(g_gpu_keys[i], g_all_temp_sensors[j].key) == 0) {
+        g_gpu_key_all_idx[i] = j;
+        break;
+      }
+    }
+  }
+  g_temp_key_idx_ready = 1;
 }
 
 // Diagnostic dump: print ALL SMC temperature keys, including filtered ones
@@ -2928,13 +3115,27 @@ static int readFanInfo(fan_info_t *fans, int maxFans) {
   if (!g_smcConn)
     return 0;
 
-  // Read number of fans
-  SMCKeyData_t val;
-  if (SMCReadKey(g_smcConn, "FNum", &val) != kIOReturnSuccess)
-    return 0;
+  int fanCount = 0;
+  if (g_fanCacheConn == g_smcConn && g_fanCacheCount >= 0) {
+    fanCount = g_fanCacheCount;
+  } else {
+    SMCKeyData_t val;
+    if (SMCReadKey(g_smcConn, "FNum", &val) != kIOReturnSuccess)
+      return 0;
+    fanCount = (unsigned char)val.bytes[0];
+    if (fanCount > 8)
+      fanCount = 8;
+    for (int i = 0; i < fanCount; i++) {
+      char key[5];
+      snprintf(key, sizeof(key), "F%dMn", i);
+      g_fanCacheMin[i] = (int)SMCGetFloatValue(g_smcConn, key);
+      snprintf(key, sizeof(key), "F%dMx", i);
+      g_fanCacheMax[i] = (int)SMCGetFloatValue(g_smcConn, key);
+    }
+    g_fanCacheConn = g_smcConn;
+    g_fanCacheCount = fanCount;
+  }
 
-  // FNum is typically a ui8 (1 byte)
-  int fanCount = (unsigned char)val.bytes[0];
   if (fanCount > maxFans)
     fanCount = maxFans;
 
@@ -2943,36 +3144,20 @@ static int readFanInfo(fan_info_t *fans, int maxFans) {
     fans[i].id = i;
     fans[i].tachReadable = 1;
 
-    // Read actual RPM: F%dAc
     snprintf(key, sizeof(key), "F%dAc", i);
     fans[i].actualRPM = (int)SMCGetFloatValue(g_smcConn, key);
+    fans[i].minRPM = g_fanCacheMin[i];
+    fans[i].maxRPM = g_fanCacheMax[i];
 
-    // Read min RPM: F%dMn
-    snprintf(key, sizeof(key), "F%dMn", i);
-    fans[i].minRPM = (int)SMCGetFloatValue(g_smcConn, key);
-
-    // Read max RPM: F%dMx
-    snprintf(key, sizeof(key), "F%dMx", i);
-    fans[i].maxRPM = (int)SMCGetFloatValue(g_smcConn, key);
-
-    // Read target RPM: F%dTg
     snprintf(key, sizeof(key), "F%dTg", i);
     fans[i].targetRPM = (int)SMCGetFloatValue(g_smcConn, key);
 
-    // A fan whose SMC floor is above zero cannot physically be stopped, so a
-    // 0 here means the tach value is not being exposed to an unprivileged
-    // reader rather than that the fan is idle. Report it as unreadable instead
-    // of a measurement: on the M2 Ultra the tach key decodes cleanly and still
-    // returns 0.00 even under sustained full-core load, while F%dMn / F%dMx
-    // read correctly. See issue #78.
     if (fans[i].actualRPM <= 0 && fans[i].minRPM > 0)
       fans[i].tachReadable = 0;
 
-    // Read mode (0=auto, 1=forced; data type varies by Mac model)
     fanModeKey(i, key);
     fans[i].mode = (int)SMCGetFloatValue(g_smcConn, key);
 
-    // Fan name — use index-based naming
     snprintf(fans[i].name, sizeof(fans[i].name), "Fan %d", i);
   }
 
@@ -3211,6 +3396,13 @@ static float readSocTemperature(float *outCpuTemp, float *outGpuTemp) {
   if (g_smcConn) {
     for (int i = 0; i < g_cpu_key_count; i++) {
       float val = (float)SMCGetFloatValue(g_smcConn, g_cpu_keys[i]);
+      if (g_temp_key_idx_ready) {
+        int idx = g_cpu_key_all_idx[i];
+        if (idx >= 0 && idx < g_all_temp_sensor_count) {
+          g_all_temp_sensors[idx].value = val;
+          g_all_temp_read_tick[idx] = g_sampleTick;
+        }
+      }
       if (val > kSiliconMinTempC) {
         cpuSum += val;
         cpuCount++;
@@ -3218,6 +3410,13 @@ static float readSocTemperature(float *outCpuTemp, float *outGpuTemp) {
     }
     for (int i = 0; i < g_gpu_key_count; i++) {
       float val = (float)SMCGetFloatValue(g_smcConn, g_gpu_keys[i]);
+      if (g_temp_key_idx_ready) {
+        int idx = g_gpu_key_all_idx[i];
+        if (idx >= 0 && idx < g_all_temp_sensor_count) {
+          g_all_temp_sensors[idx].value = val;
+          g_all_temp_read_tick[idx] = g_sampleTick;
+        }
+      }
       if (val > kSiliconMinTempC) {
         gpuSum += val;
         gpuCount++;
@@ -3608,46 +3807,71 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   static mach_timebase_info_data_t s_tb = {0, 0};
   if (s_tb.denom == 0) mach_timebase_info(&s_tb);
 
-  CFDictionaryRef sample1 =
-      IOReportCreateSamples(g_subscription, g_channels, NULL);
-  uint64_t t1 = mach_absolute_time();
+  g_sampleTick++;
+
+  CFDictionaryRef sample1 = NULL;
+  uint64_t t1 = 0;
+  int reusedPrevSample = 0;
+  if (g_prevSample != NULL && g_prevSampleSub == g_subscription &&
+      durationMs > 0) {
+    uint64_t now0 = mach_absolute_time();
+    uint64_t elapsedMs =
+        s_tb.denom ? (now0 - g_prevSampleTime) * s_tb.numer / s_tb.denom / 1000000ull
+                   : 0;
+    uint64_t maxCarryMs = (durationMs > 1250) ? (uint64_t)durationMs * 4ull : 5000ull;
+    if (elapsedMs >= 50 && elapsedMs <= maxCarryMs) {
+      sample1 = g_prevSample;
+      t1 = g_prevSampleTime;
+      g_prevSample = NULL;
+      reusedPrevSample = 1;
+    }
+  }
+  if (!reusedPrevSample) {
+    if (g_prevSample != NULL) {
+      CFRelease(g_prevSample);
+      g_prevSample = NULL;
+      g_prevSampleSub = NULL;
+    }
+    sample1 = IOReportCreateSamples(g_subscription, g_channels, NULL);
+    t1 = mach_absolute_time();
+  }
 
   if (sample1 == NULL)
     return metrics;
 
-  // Sample the ANE power-state duty cycle across the measurement window, in
-  // place of a single window sleep so it adds no extra latency. Used as the
-  // fallback ANE-activity signal when the PMP performance-floor channels are
-  // absent (M5 Max / macOS 27, non-root). anePowerStatePct < 0 => unavailable.
   double anePowerStatePct = -1.0;
-  // Exclave ANE (M5 / M5 Max): power-state signal is binary-only. Recorded here
-  // but only surfaced (metrics.aneIsExclave) if the binary power-state fallback
-  // is actually used — i.e. no util-floor channel AND no bandwidth signal exist.
-  // That way a working ANE channel (e.g. metaspartan's combined RD+WR PMP path)
-  // keeps its real %/GB/s display instead of being overridden by ON/idle.
   int aneExclaveDetected = 0;
   {
-    io_service_t aneSvcs[MAX_ANE_SERVICES];
-    int aneSvcCount = collectAneServices(aneSvcs, MAX_ANE_SERVICES);
-    sortAneServicesByDie(aneSvcs, aneSvcCount);
-    for (int ai = 0; ai < aneSvcCount; ai++) {
-      if (aneServiceIsExclave(aneSvcs[ai])) {
-        aneExclaveDetected = 1;
-        break;
+    if (g_cachedAneSvcCount < 0) {
+      g_cachedAneSvcCount =
+          collectAneServices(g_cachedAneSvcs, MAX_ANE_SERVICES);
+      sortAneServicesByDie(g_cachedAneSvcs, g_cachedAneSvcCount);
+      g_cachedAneExclave = 0;
+      for (int ai = 0; ai < g_cachedAneSvcCount; ai++) {
+        if (aneServiceIsExclave(g_cachedAneSvcs[ai])) {
+          g_cachedAneExclave = 1;
+          break;
+        }
       }
     }
-    int slices = durationMs / 50; // ~50ms cadence (20 samples over a 1s window)
+    io_service_t *aneSvcs = g_cachedAneSvcs;
+    int aneSvcCount = g_cachedAneSvcCount;
+    aneExclaveDetected = g_cachedAneExclave;
+
+    int slices = durationMs / 50;
     if (slices < 1) slices = 1;
     useconds_t sliceUs = (useconds_t)((long)durationMs * 1000 / slices);
-    // Bound the window by wall-clock time, not by the slice count. Each slice
-    // is a usleep plus the ANE power-state reads; under Background QoS / App
-    // Nap the kernel coalesces timers and a 50 ms usleep can take several
-    // times longer, which stretched a 1 s window to 3-5 s. The rates stay
-    // correct (they are divided by actualDurationNs), but the sample period
-    // silently drifted far from --interval.
     uint64_t windowTicks =
         s_tb.numer ? (uint64_t)durationMs * 1000000ull * s_tb.denom / s_tb.numer : 0;
     uint64_t deadline = t1 + windowTicks;
+    if (reusedPrevSample && g_aneNeedsPowerStatePoll) {
+      uint64_t nowPoll = mach_absolute_time();
+      if (nowPoll >= deadline) {
+        uint64_t minPollTicks =
+            s_tb.numer ? 100000000ull * s_tb.denom / s_tb.numer : 0;
+        deadline = nowPoll + minPollTicks;
+      }
+    }
     int samples = 0, powered = 0;
     int perSamples[MAX_ANE_SERVICES] = {0};
     int perPowered[MAX_ANE_SERVICES] = {0};
@@ -3681,9 +3905,6 @@ PowerMetrics samplePowerMetrics(int durationMs) {
             (double)perPowered[ci] / (double)perSamples[ci] * 100.0;
       }
     }
-    for (int ai = 0; ai < aneSvcCount; ai++) {
-      if (aneSvcs[ai] != MACH_PORT_NULL) IOObjectRelease(aneSvcs[ai]);
-    }
     if (samples > 0)
       anePowerStatePct = (double)powered / (double)samples * 100.0;
   }
@@ -3702,7 +3923,12 @@ PowerMetrics samplePowerMetrics(int durationMs) {
 
   CFDictionaryRef delta = IOReportCreateSamplesDelta(sample1, sample2, NULL);
   CFRelease(sample1);
-  CFRelease(sample2);
+  if (g_prevSample != NULL) {
+    CFRelease(g_prevSample);
+  }
+  g_prevSample = sample2;
+  g_prevSampleTime = t2;
+  g_prevSampleSub = g_subscription;
 
   if (delta == NULL)
     return metrics;
@@ -3740,6 +3966,12 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   int64_t amcExactDcsReadBytes = 0;
   int64_t amcExactDcsWriteBytes = 0;
   int64_t amcExactDcsCombinedBytes = 0;
+  int64_t amcTotalDcsReadBytes = 0;
+  int64_t amcTotalDcsWriteBytes = 0;
+  int64_t amcTotalDcsCombinedBytes = 0;
+  int64_t amcPrimDcsReadBytes = 0;
+  int64_t amcPrimDcsWriteBytes = 0;
+  int64_t amcPrimDcsCombinedBytes = 0;
   int64_t amcPartitionDcsReadBytes = 0;
   int64_t amcPartitionDcsWriteBytes = 0;
   int64_t amcPartitionDcsCombinedBytes = 0;
@@ -3749,6 +3981,10 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   int64_t amcRequestWriteBytes = 0;
   int hasAmcExactDcsDirectional = 0;
   int hasAmcExactDcsCombined = 0;
+  int hasAmcTotalDcsDirectional = 0;
+  int hasAmcTotalDcsCombined = 0;
+  int hasAmcPrimDcsDirectional = 0;
+  int hasAmcPrimDcsCombined = 0;
   int hasAmcPartitionDcsDirectional = 0;
   int hasAmcPartitionDcsCombined = 0;
   int hasAmcClientDcs = 0;
@@ -3930,16 +4166,16 @@ PowerMetrics samplePowerMetrics(int durationMs) {
         if (strcmp(sub, "CPU Complex Performance States") != 0)
           continue;
 
-        // Check MCPU first — on M5+ chips, MCPU0/MCPU1 contain "CPU0"/"CPU1"
-        // which would falsely match the E-cluster/P-cluster fallbacks.
-        int isMCluster = (strstr(chn, "MCPU") != NULL);
-        int isSCluster = (strstr(chn, "SCPU") != NULL);
+        int isMCluster = (strstr(chn, "MCPU") != NULL) ||
+                         isAccClusterChannel(chn, "MACC");
+        int isSCluster = (strstr(chn, "SCPU") != NULL) ||
+                         isAccClusterChannel(chn, "SACC");
 
-        // E-Cluster: ECPU (M1-M4), or legacy CPU0 fallback (but NOT MCPU0)
         int isECluster = (strstr(chn, "ECPU") != NULL) ||
+                         isAccClusterChannel(chn, "EACC") ||
                          (!isMCluster && strcmp(chn, "CPU0") == 0);
-        // P-Cluster: PCPU (all chips), or legacy CPU1 fallback (but NOT MCPU1)
         int isPCluster = (strstr(chn, "PCPU") != NULL) ||
+                         isAccClusterChannel(chn, "PACC") ||
                          (!isMCluster && strcmp(chn, "CPU1") == 0);
 
         if (isECluster || isPCluster || isSCluster || isMCluster) {
@@ -3959,7 +4195,8 @@ PowerMetrics samplePowerMetrics(int durationMs) {
               CFStringGetCString(stateName, nameBuf, sizeof(nameBuf),
                                  kCFStringEncodingUTF8);
 
-              if (strcmp(nameBuf, "OFF") != 0 && strcmp(nameBuf, "IDLE") != 0) {
+              if (strcmp(nameBuf, "OFF") != 0 && strcmp(nameBuf, "IDLE") != 0 &&
+                  strcmp(nameBuf, "DOWN") != 0 && strcmp(nameBuf, "SLEEP") != 0) {
                 activeTime += residency;
 
                 int freq = 0;
@@ -4094,6 +4331,28 @@ PowerMetrics samplePowerMetrics(int durationMs) {
         } else {
           amcExactDcsCombinedBytes += val;
           hasAmcExactDcsCombined = 1;
+        }
+      } else if (isTotalDCSChannel(chn)) {
+        if (direction == 1) {
+          amcTotalDcsReadBytes += val;
+          hasAmcTotalDcsDirectional = 1;
+        } else if (direction == 2) {
+          amcTotalDcsWriteBytes += val;
+          hasAmcTotalDcsDirectional = 1;
+        } else {
+          amcTotalDcsCombinedBytes += val;
+          hasAmcTotalDcsCombined = 1;
+        }
+      } else if (isPrimAggregateDCSChannel(chn)) {
+        if (direction == 1) {
+          amcPrimDcsReadBytes += val;
+          hasAmcPrimDcsDirectional = 1;
+        } else if (direction == 2) {
+          amcPrimDcsWriteBytes += val;
+          hasAmcPrimDcsDirectional = 1;
+        } else {
+          amcPrimDcsCombinedBytes += val;
+          hasAmcPrimDcsCombined = 1;
         }
       } else if (isPartitionDCSChannel(chn)) {
         if (direction == 1) {
@@ -4300,15 +4559,20 @@ PowerMetrics samplePowerMetrics(int durationMs) {
       metrics.sClusterMaxFreqMHz = sClusterMaxFreq;
     }
   } else {
-    // M1-M4: PCPU -> pCluster, SCPU -> sCluster (if present)
     if (hasPCPU) {
       metrics.pClusterActive = pcpuActive;
       metrics.pClusterFreqMHz = pcpuFreq;
       metrics.pClusterMaxFreqMHz = pcpuMaxFreq;
     }
-    metrics.sClusterActive = sClusterActive;
-    metrics.sClusterFreqMHz = sClusterFreq;
-    metrics.sClusterMaxFreqMHz = sClusterMaxFreq;
+    if (sClusterFreq == 0 && sClusterMaxFreq == 0 && hasPCPU && g_expected_scores > 0) {
+      metrics.sClusterActive = pcpuActive;
+      metrics.sClusterFreqMHz = pcpuFreq;
+      metrics.sClusterMaxFreqMHz = pcpuMaxFreq;
+    } else {
+      metrics.sClusterActive = sClusterActive;
+      metrics.sClusterFreqMHz = sClusterFreq;
+      metrics.sClusterMaxFreqMHz = sClusterMaxFreq;
+    }
   }
 
   // Prefer whole-CPU energy totals; fall back to the sum of cluster-type
@@ -4363,19 +4627,31 @@ PowerMetrics samplePowerMetrics(int durationMs) {
       metrics.dramPower = smcDramW;
   }
 
-  if (hasAmcExactDcsDirectional) {
+  if (amcExactDcsReadBytes + amcExactDcsWriteBytes > 0) {
     metrics.dramReadBytes = amcExactDcsReadBytes;
     metrics.dramWriteBytes = amcExactDcsWriteBytes;
-  } else if (hasAmcExactDcsCombined) {
+  } else if (amcExactDcsCombinedBytes > 0) {
     metrics.dramReadBytes = amcExactDcsCombinedBytes / 2;
     metrics.dramWriteBytes = amcExactDcsCombinedBytes - metrics.dramReadBytes;
-  } else if (hasAmcPartitionDcsDirectional) {
+  } else if (amcTotalDcsReadBytes + amcTotalDcsWriteBytes > 0) {
+    metrics.dramReadBytes = amcTotalDcsReadBytes;
+    metrics.dramWriteBytes = amcTotalDcsWriteBytes;
+  } else if (amcTotalDcsCombinedBytes > 0) {
+    metrics.dramReadBytes = amcTotalDcsCombinedBytes / 2;
+    metrics.dramWriteBytes = amcTotalDcsCombinedBytes - metrics.dramReadBytes;
+  } else if (amcPrimDcsReadBytes + amcPrimDcsWriteBytes > 0) {
+    metrics.dramReadBytes = amcPrimDcsReadBytes;
+    metrics.dramWriteBytes = amcPrimDcsWriteBytes;
+  } else if (amcPrimDcsCombinedBytes > 0) {
+    metrics.dramReadBytes = amcPrimDcsCombinedBytes / 2;
+    metrics.dramWriteBytes = amcPrimDcsCombinedBytes - metrics.dramReadBytes;
+  } else if (amcPartitionDcsReadBytes + amcPartitionDcsWriteBytes > 0) {
     metrics.dramReadBytes = amcPartitionDcsReadBytes;
     metrics.dramWriteBytes = amcPartitionDcsWriteBytes;
-  } else if (hasAmcPartitionDcsCombined) {
+  } else if (amcPartitionDcsCombinedBytes > 0) {
     metrics.dramReadBytes = amcPartitionDcsCombinedBytes / 2;
     metrics.dramWriteBytes = amcPartitionDcsCombinedBytes - metrics.dramReadBytes;
-  } else if (hasAmcClientDcs) {
+  } else if (amcClientDcsReadBytes + amcClientDcsWriteBytes > 0) {
     metrics.dramReadBytes = amcClientDcsReadBytes;
     metrics.dramWriteBytes = amcClientDcsWriteBytes;
   }
@@ -4397,6 +4673,10 @@ PowerMetrics samplePowerMetrics(int durationMs) {
 
   int hasDirectDramSource = hasAmcExactDcsDirectional ||
                             hasAmcExactDcsCombined ||
+                            hasAmcTotalDcsDirectional ||
+                            hasAmcTotalDcsCombined ||
+                            hasAmcPrimDcsDirectional ||
+                            hasAmcPrimDcsCombined ||
                             hasAmcPartitionDcsDirectional ||
                             hasAmcPartitionDcsCombined ||
                             hasAmcClientDcs;
@@ -4418,11 +4698,19 @@ PowerMetrics samplePowerMetrics(int durationMs) {
         g_direct_dram_bw_zero_samples++;
 
       if (g_direct_dram_bw_zero_samples >= 3 && fallbackTrafficLikely) {
+        int hadPmpAttempted = g_pmp_channels_attempted;
         g_dram_bw_fallback_enabled = 1;
         ensurePMPDramChannels();
-        startBgCalibrationOnce();
+        if (hadPmpAttempted && !g_pmp_dram_seen && g_direct_dram_bw_zero_samples >= 5) {
+          startBgCalibrationOnce();
+        }
       }
     }
+  }
+
+  if (pmpDramCount > 0 || pmpDramReadBytes > 0 || pmpDramWriteBytes > 0 ||
+      pmpDramCombinedBytes > 0) {
+    g_pmp_dram_seen = 1;
   }
 
   int allowDramFallback =
@@ -4454,12 +4742,12 @@ PowerMetrics samplePowerMetrics(int durationMs) {
     }
   }
 
-  if (!g_direct_dram_bw_available &&
+  if (!g_direct_dram_bw_available && !g_pmp_dram_seen &&
       metrics.dramReadBytes == 0 && metrics.dramWriteBytes == 0 &&
       fallbackTrafficLikely) {
     if (g_direct_dram_bw_zero_samples < 1000000)
       g_direct_dram_bw_zero_samples++;
-    if (g_direct_dram_bw_zero_samples >= 3)
+    if (g_direct_dram_bw_zero_samples >= 5)
       startBgCalibrationOnce();
   }
 
@@ -4495,10 +4783,14 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   // real %/GB-s display is kept (maintainer preference for layout 19), and the
   // exclave binary ON/idle treatment only applies in this last-resort case.
   bool haveAneBandwidth = (metrics.aneReadBytes + metrics.aneWriteBytes) > 0;
-  if (!sawAneUtilChannel && !haveAneBandwidth && anePowerStatePct >= 0.0) {
+  if (!sawAneUtilChannel && !haveAneBandwidth && metrics.anePower <= 0 &&
+      anePowerStatePct >= 0.0) {
     metrics.aneActive = anePowerStatePct;
-    metrics.aneIsPowerState = 1; // signal the UI to label this "powered", not a %
-    metrics.aneIsExclave = aneExclaveDetected; // binary ON/idle only here
+    metrics.aneIsPowerState = 1;
+    metrics.aneIsExclave = aneExclaveDetected;
+    g_aneNeedsPowerStatePoll = 1;
+  } else {
+    g_aneNeedsPowerStatePoll = 0;
   }
 
   // Fallback: estimate DRAM BW from DRAM power after local calibration.
@@ -4565,31 +4857,21 @@ PowerMetrics samplePowerMetrics(int durationMs) {
   metrics.displayOn = builtinDisplayIsOn();
   metrics.wifiAwake = readWifiAwakeShare();
 
-  // Read fan data
   metrics.fanCount = readFanInfo(metrics.fans, 8);
 
-  // Read all temperature sensors
-  loadAllTempSensors();
-
-  // Strategy: Validate HID per-core data against expected core counts.
-  // Use HID for a category ONLY if it provides >= expected physical cores.
-  // Otherwise fall back to SMC (with category-aware 10°C threshold).
-  // This prevents M2 Max's incomplete/garbage HID from replacing good SMC data.
-
   static int smcTempTick = 0;
-  int refreshSlowSensors = (smcTempTick % 5 == 0);  // Refresh every 5th tick
+  int refreshSlowSensors = (smcTempTick % 5 == 0);
   smcTempTick++;
 
-  // Steps 4 and 5 build only the full sensor list. Every key is an SMC round
-  // trip: on an M4 Max this loop was over a third of mactop's sampling time
-  // while the other layouts showed just the CPU/GPU averages read below.
-  // When the list is shown again, refresh the slow sensors at once instead of
-  // showing values from before the switch.
   static int prevFullTempList = 0;
   int fullTempList = g_wantAllTemps;
+  int switchedToFullTemps = (fullTempList && !prevFullTempList);
+  if (fullTempList) {
+    loadAllTempSensors();
+  }
   if (!fullTempList) {
     refreshSlowSensors = 0;
-  } else if (!prevFullTempList) {
+  } else if (switchedToFullTemps) {
     refreshSlowSensors = 1;
   }
   prevFullTempList = fullTempList;
@@ -4648,23 +4930,30 @@ PowerMetrics samplePowerMetrics(int durationMs) {
     }
   }
 
-  // Only call readSocTemperature if HID didn't provide both CPU and GPU temps
+  uint64_t tempNowNs =
+      s_tb.denom ? mach_absolute_time() * s_tb.numer / s_tb.denom : 0;
   float fallbackCpuTemp = 0.0f;
   float fallbackGpuTemp = 0.0f;
   if (!gotCpuFromHID || !gotGpuFromHID) {
-    metrics.socTemp = readSocTemperature(&fallbackCpuTemp, &fallbackGpuTemp);
-    if (!gotCpuFromHID && fallbackCpuTemp > 0) metrics.cpuTemp = fallbackCpuTemp;
-    if (!gotGpuFromHID && fallbackGpuTemp > 0) metrics.gpuTemp = fallbackGpuTemp;
+    if (g_lastSocTempNs == 0 || switchedToFullTemps ||
+        (tempNowNs - g_lastSocTempNs) >= 1800000000ull) {
+      g_cachedSocTemp = readSocTemperature(&fallbackCpuTemp, &fallbackGpuTemp);
+      g_cachedCpuTemp = fallbackCpuTemp;
+      g_cachedGpuTemp = fallbackGpuTemp;
+      g_lastSocTempNs = tempNowNs;
+    }
+    metrics.socTemp = g_cachedSocTemp;
+    if (!gotCpuFromHID && g_cachedCpuTemp > 0) metrics.cpuTemp = g_cachedCpuTemp;
+    if (!gotGpuFromHID && g_cachedGpuTemp > 0) metrics.gpuTemp = g_cachedGpuTemp;
   } else {
     metrics.socTemp = (metrics.cpuTemp > metrics.gpuTemp) ? metrics.cpuTemp : metrics.gpuTemp;
   }
 
   int validSensorCount = 0;
 
-  // Step 3: Add validated HID sensors for categories that passed validation
   if (hidTotal > 0) {
     for (int i = 0; i < hidTotal && validSensorCount < 512; i++) {
-      char hk = hidSensors[i].key[1]; // e, p, s, or g
+      char hk = hidSensors[i].key[1];
       int include = 0;
       if (hk == 'e' && useHidEcore) include = 1;
       else if (hk == 'p' && useHidPcore) include = 1;
@@ -4676,14 +4965,17 @@ PowerMetrics samplePowerMetrics(int durationMs) {
     }
   }
 
-  // Step 4: Add SMC sensors, skipping categories already covered by HID.
-  // Tiered caching: slow-changing sensors (Ambient, Board, SSD, VRM, etc.)
-  // are only read from SMC every 5th tick to reduce IPC overhead.
+  int refreshCoreSensors =
+      fullTempList &&
+      (g_lastCoreTempListNs == 0 || switchedToFullTemps ||
+       (tempNowNs - g_lastCoreTempListNs) >= 1800000000ull);
+  if (refreshCoreSensors) {
+    g_lastCoreTempListNs = tempNowNs;
+  }
 
   for (int i = 0; fullTempList && i < g_all_temp_sensor_count && validSensorCount < 512; i++) {
     char k1 = g_all_temp_sensors[i].key[1];
 
-    // Check if this SMC key's category is already covered by HID
     int coveredByHID = 0;
     if ((k1 == 'e') && useHidEcore) coveredByHID = 1;
     else if ((k1 == 'p' || k1 == 'f') && useHidPcore) coveredByHID = 1;
@@ -4692,18 +4984,21 @@ PowerMetrics samplePowerMetrics(int durationMs) {
 
     if (coveredByHID) continue;
 
-    // Classify: silicon core sensors change rapidly, environmental sensors don't
     int isCoreKey = (k1 == 'p' || k1 == 'e' || k1 == 'f' || k1 == 's' ||
                      k1 == 'c' || k1 == 'C' || k1 == 'g' || k1 == 'R');
-    int isSlowSensor = !isCoreKey;  // Ambient, Board, SSD, VRM, etc.
+    int isSlowSensor = !isCoreKey;
 
     float v;
-    if (isSlowSensor && !refreshSlowSensors && g_all_temp_sensors[i].value > 0.0f) {
-      // Use cached value for slow-changing sensors between refreshes
-      v = g_all_temp_sensors[i].value;  // Last known value
+    if (g_all_temp_read_tick[i] == g_sampleTick) {
+      v = g_all_temp_sensors[i].value;
+    } else if (isSlowSensor && !refreshSlowSensors && g_all_temp_read_tick[i] > 0) {
+      v = g_all_temp_sensors[i].value;
+    } else if (isCoreKey && !refreshCoreSensors && g_all_temp_read_tick[i] > 0) {
+      v = g_all_temp_sensors[i].value;
     } else if (g_smcConn) {
       v = (float)SMCGetFloatValue(g_smcConn, g_all_temp_sensors[i].key);
-      g_all_temp_sensors[i].value = v;  // Update cached value
+      g_all_temp_sensors[i].value = v;
+      g_all_temp_read_tick[i] = g_sampleTick;
     } else {
       v = g_all_temp_sensors[i].value;
     }
@@ -4736,6 +5031,32 @@ PowerMetrics samplePowerMetrics(int durationMs) {
 }
 
 void cleanupIOReport() {
+  if (g_prevSample != NULL) {
+    CFRelease(g_prevSample);
+    g_prevSample = NULL;
+  }
+  g_prevSampleTime = 0;
+  g_prevSampleSub = NULL;
+  g_aneNeedsPowerStatePoll = 0;
+  if (g_cachedAneSvcCount > 0) {
+    for (int i = 0; i < g_cachedAneSvcCount; i++) {
+      if (g_cachedAneSvcs[i] != MACH_PORT_NULL) {
+        IOObjectRelease(g_cachedAneSvcs[i]);
+        g_cachedAneSvcs[i] = MACH_PORT_NULL;
+      }
+    }
+  }
+  g_cachedAneSvcCount = -1;
+  g_cachedAneExclave = 0;
+  g_lastSocTempNs = 0;
+  g_lastCoreTempListNs = 0;
+  g_cachedSocTemp = 0.0f;
+  g_cachedCpuTemp = 0.0f;
+  g_cachedGpuTemp = 0.0f;
+  g_fanCacheConn = 0;
+  g_fanCacheCount = -1;
+  g_sysPwrCacheConn = 0;
+  g_sysPwrCacheIdx = -1;
   if (g_channels != NULL) {
     CFRelease(g_channels);
     g_channels = NULL;
@@ -4745,6 +5066,7 @@ void cleanupIOReport() {
   g_direct_dram_bw_zero_samples = 0;
   g_dram_bw_fallback_enabled = 0;
   g_pmp_channels_attempted = 0;
+  g_pmp_dram_seen = 0;
   g_bg_calibration_started = 0;
   g_dramPowerFloorW = 0.0;
   g_dram_power_calibrated = 0;
