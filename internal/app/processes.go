@@ -10,8 +10,9 @@ package app
 #include <mach/mach_init.h>
 #include <mach/mach_time.h>
 
-static inline time_t get_proc_starttime(struct kinfo_proc *kp) {
-    return kp->kp_proc.p_un.__p_starttime.tv_sec;
+static inline int64_t get_proc_start_usec(struct kinfo_proc *kp) {
+    struct timeval tv = kp->kp_proc.p_un.__p_starttime;
+    return (int64_t)tv.tv_sec * 1000000 + tv.tv_usec;
 }
 
 extern kern_return_t vm_deallocate(vm_map_t target_task, vm_address_t address, vm_size_t size);
@@ -69,7 +70,7 @@ type ProcessTimeState struct {
 	Timestamp time.Time
 	Command   string
 	TimeStr   string
-	CreateSec int64
+	StartUsec int64
 }
 
 var prevProcessTimes = make(map[int]ProcessTimeState)
@@ -121,16 +122,28 @@ func getTimebase() {
 	C.mach_timebase_info(&timebaseInfo)
 }
 
+func computeProcessCPUPercent(totalTimeNs uint64, now time.Time, prev ProcessTimeState, hasPrev bool, startUsec int64) float64 {
+	if !hasPrev || prev.StartUsec != startUsec || totalTimeNs <= prev.Time {
+		return 0.0
+	}
+	wallDelta := now.Sub(prev.Timestamp).Nanoseconds()
+	if wallDelta <= 0 {
+		return 0.0
+	}
+	return (float64(totalTimeNs-prev.Time) / float64(wallDelta)) * 100.0
+}
+
 func processOsProc(kp *C.struct_kinfo_proc, now time.Time, prevProcessTimes map[int]ProcessTimeState, totalMem uint64, numer, denom uint64) (ProcessMetrics, int, ProcessTimeState, bool) {
 	pid := int(kp.kp_proc.p_pid)
 	if pid == 0 {
 		return ProcessMetrics{}, 0, ProcessTimeState{}, false
 	}
 
-	createSec := int64(C.get_proc_starttime(kp))
+	startUsec := int64(C.get_proc_start_usec(kp))
 	prevState, hasPrev := prevProcessTimes[pid]
+	sameProcess := hasPrev && prevState.StartUsec == startUsec
 	var comm string
-	if hasPrev && prevState.CreateSec == createSec && cCommMatchesPrefix(prevState.Command, &kp.kp_proc.p_comm[0]) {
+	if sameProcess && cCommMatchesPrefix(prevState.Command, &kp.kp_proc.p_comm[0]) {
 		comm = prevState.Command
 	} else {
 		comm = C.GoString(&kp.kp_proc.p_comm[0])
@@ -144,7 +157,7 @@ func processOsProc(kp *C.struct_kinfo_proc, now time.Time, prevProcessTimes map[
 	vszBytes := int64(0)
 	totalTimeNs := uint64(0)
 
-	taskInfo := &procTaskInfoScratch // caller holds prevProcessTimesMutex
+	taskInfo := &procTaskInfoScratch
 	*taskInfo = C.struct_proc_taskinfo{}
 	ret := C.proc_pidinfo(C.int(pid), C.PROC_PIDTASKINFO, 0, unsafe.Pointer(taskInfo), C.int(C.sizeof_struct_proc_taskinfo))
 	if ret == C.int(C.sizeof_struct_proc_taskinfo) {
@@ -154,17 +167,10 @@ func processOsProc(kp *C.struct_kinfo_proc, now time.Time, prevProcessTimes map[
 		totalTimeNs = (rawTime * numer) / denom
 	}
 
-	cpuPercent := 0.0
-	if hasPrev {
-		timeDelta := totalTimeNs - prevState.Time
-		wallDelta := now.Sub(prevState.Timestamp).Nanoseconds()
-		if wallDelta > 0 && timeDelta > 0 {
-			cpuPercent = (float64(timeDelta) / float64(wallDelta)) * 100.0
-		}
-	}
+	cpuPercent := computeProcessCPUPercent(totalTimeNs, now, prevState, hasPrev, startUsec)
 
 	var timeStr string
-	if hasPrev && prevState.Time == totalTimeNs && prevState.TimeStr != "" {
+	if sameProcess && prevState.Time == totalTimeNs && prevState.TimeStr != "" {
 		timeStr = prevState.TimeStr
 	} else {
 		totalSeconds := float64(totalTimeNs) / 1e9
@@ -176,7 +182,7 @@ func processOsProc(kp *C.struct_kinfo_proc, now time.Time, prevProcessTimes map[
 		Timestamp: now,
 		Command:   comm,
 		TimeStr:   timeStr,
-		CreateSec: createSec,
+		StartUsec: startUsec,
 	}
 
 	memPercent := 0.0
@@ -201,6 +207,7 @@ func processOsProc(kp *C.struct_kinfo_proc, now time.Time, prevProcessTimes map[
 		Started:     "",
 		Time:        timeStr,
 		LastUpdated: now,
+		StartUsec:   startUsec,
 	}
 	return pm, pid, newState, true
 }
@@ -754,9 +761,24 @@ func updateKillModal() {
 	}
 }
 
-func showKillModal(pid int) {
+// processStartUsec returns when the process now holding pid started, in µs
+// since the epoch, and false if there is no such process.
+func processStartUsec(pid int) (int64, bool) {
+	mib := []C.int{C.CTL_KERN, C.KERN_PROC, C.KERN_PROC_PID, C.int(pid)}
+	var kp C.struct_kinfo_proc
+	size := C.size_t(C.sizeof_struct_kinfo_proc)
+	if ret, _ := C.sysctl(&mib[0], 4, unsafe.Pointer(&kp), &size, nil, 0); ret != 0 || size == 0 {
+		return 0, false
+	}
+	return int64(C.get_proc_start_usec(&kp)), true
+}
+
+// showKillModal asks to confirm killing the process that had pid and started
+// at startUsec; executeKill signals nothing else.
+func showKillModal(pid int, startUsec int64) {
 	killPending = true
 	killPID = pid
+	killStartUsec = startUsec
 	confirmModal.ActiveButtonIndex = 1
 
 	if len(confirmModal.Buttons) >= 2 {
@@ -800,7 +822,11 @@ func handleKillPending(e ui.Event) {
 }
 
 func executeKill() {
-	if err := syscall.Kill(killPID, syscall.SIGTERM); err == nil {
+	// The list or the modal may be old by now: do not signal a process that
+	// took over the PID of the one that was picked.
+	if start, ok := processStartUsec(killPID); !ok || start != killStartUsec {
+		stderrLogger.Printf("Not killing PID %d: the selected process has exited\n", killPID)
+	} else if err := syscall.Kill(killPID, syscall.SIGTERM); err == nil {
 		stderrLogger.Printf("Sent SIGTERM to PID %d\n", killPID)
 
 		if procs, err := getProcessList(lastGPUMetrics.ActivePercent); err == nil {
