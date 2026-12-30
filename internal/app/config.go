@@ -67,6 +67,7 @@ type MenuBarConfig struct {
 	LabelColor      string `json:"label_color,omitempty"`      // Hex color for letter labels, percent text, and wattage text (default: system labelColor)
 	SystemColors    *bool  `json:"system_colors,omitempty"`    // Draw the status item and the dropdown text in black or white to suit the backdrop, as macOS does for its own items; the hex colors above are ignored. The memory bar alone keeps a color: green, yellow or red by memory pressure (default: true)
 	ColorGraphs     *bool  `json:"color_graphs,omitempty"`     // Draw the history graphs of the panel in color, one hue per thing measured, each with a light and a dark variant; off, they are drawn in the label color alone. CPU, GPU, ANE and memory take the hex colors above when system_colors is off (default: true)
+	ShowAverages    *bool  `json:"show_averages,omitempty"`    // Panel graphs: give the averages over the last 30 seconds and over the history window under each title (default: true)
 	AllProcesses    *bool  `json:"all_processes,omitempty"`    // Process list of the panel: fill in CPU and memory of other users' processes, which the kernel does not give an unprivileged caller, by running /bin/ps once per reading; off, only the user's own processes have figures (default: true)
 	BarOrder        string `json:"bar_order,omitempty"`
 	PanelSections   string `json:"panel_sections,omitempty"` // Sections of the dropdown panel, top to bottom, columns separated by ";" - e.g. "cpu,gpu,memory,swap;thermal,disk,network,load;power,fans". Set by dragging a section with Command held
@@ -208,6 +209,9 @@ func loadMenuBarConfig() MenuBarConfig {
 	}
 	if m.ColorGraphs != nil {
 		cfg.ColorGraphs = m.ColorGraphs
+	}
+	if m.ShowAverages != nil {
+		cfg.ShowAverages = m.ShowAverages
 	}
 	if m.AllProcesses != nil {
 		cfg.AllProcesses = m.AllProcesses

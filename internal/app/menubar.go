@@ -108,6 +108,7 @@ typedef struct {
     int system_colors;
     int color_graphs;
     int all_processes;
+    int show_averages;
     char cpu_color[8];
     char gpu_color[8];
     char ane_color[8];
@@ -439,6 +440,7 @@ func applyMenuBarConfig() {
 	ccfg.system_colors = boolToInt(mbCfg.SystemColors, 1)
 	ccfg.color_graphs = boolToInt(mbCfg.ColorGraphs, 1)
 	ccfg.all_processes = boolToInt(mbCfg.AllProcesses, 1)
+	ccfg.show_averages = boolToInt(mbCfg.ShowAverages, 1)
 	processesViaPS.Store(ccfg.all_processes != 0)
 	copyColorToCBuf(&ccfg.cpu_color, mbCfg.CPUColor)
 	copyColorToCBuf(&ccfg.gpu_color, mbCfg.GPUColor)
@@ -630,6 +632,18 @@ func GoSaveMenuBarAllProcesses(on C.int) {
 	}
 	currentConfig.MenuBar.AllProcesses = cBoolToPtr(on)
 	processesViaPS.Store(on != 0)
+	saveConfig()
+}
+
+// GoSaveMenuBarShowAverages is called from ObjC with the state of the
+// "averages on graphs" switch.
+//
+//export GoSaveMenuBarShowAverages
+func GoSaveMenuBarShowAverages(on C.int) {
+	if currentConfig.MenuBar == nil {
+		currentConfig.MenuBar = &MenuBarConfig{}
+	}
+	currentConfig.MenuBar.ShowAverages = cBoolToPtr(on)
 	saveConfig()
 }
 
